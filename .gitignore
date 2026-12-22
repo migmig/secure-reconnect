@@ -1,0 +1,6 @@
+.DS_Store
+*.ovpn
+auth-file*
+*.log
+config
+.scratch/
