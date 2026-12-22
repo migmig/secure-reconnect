@@ -1,0 +1,93 @@
+#!/bin/bash
+#
+# tools/install.sh — 'make install' 이 호출. sudo 가 필요한 단계만 sudo 로 한다.
+#   1) 앱 서명 확인(Team ID) → 앱의 vpn 폴더를 root 소유 복사본으로 (/usr/local/libexec/secure-access/bin)
+#   2) root 래퍼 /usr/local/sbin/secure-access-up + /etc/sudoers.d/secure-access (정해진 인자만 NOPASSWD)
+#   3) 클라이언트 /usr/local/bin/secure-access (+ 선택 별칭: make install ALIAS=sa)
+#
+set -euo pipefail
+PROJ="$(cd "$(dirname "$0")/.." && pwd)"
+APP="/Applications/NAVER Cloud Secure Access.app"
+VPN="$APP/Contents/Resources/vpn"
+TEAM="RX8JGWX6RU"                 # NAVER CLOUD Secure Access 1.2.7 서명 Team ID (Ncurity)
+PREFIX=/usr/local
+LIBROOT="$PREFIX/libexec/secure-access"
+LIBEXEC="$LIBROOT/bin"            # 경로에 'vpn/openvpn' 이 들어가지 않게 'bin' (naver-vpn 의 pkill 패턴과 안 겹침)
+SBIN="$PREFIX/sbin"; BIN="$PREFIX/bin"; SUDOERSD=/etc/sudoers.d
+REALUSER="$(id -un)"; HOMEDIR="$HOME"
+ALIAS_NAME="${ALIAS:-}"
+FILES="openvpn dns-updown openssl.cnf MCProvider.dylib libMagicCrypto.dylib MagicCryptoV22.dll.lic libssl.3.dylib libcrypto.3.dylib liblz4.1.dylib liblzo2.2.dylib"
+
+say(){ printf '│  %s\n' "$*"; }
+die(){ printf '❌ %s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" != 0 ] || die "'sudo make install' 말고 'make install' 로 실행하세요."
+[ -d "$VPN" ] || die "앱이 없습니다: $APP"
+[[ "$REALUSER" =~ ^[a-z_][a-z0-9_.-]*$ ]] || die "지원하지 않는 사용자명: $REALUSER"
+[[ "$HOMEDIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || die "지원하지 않는 홈 경로: $HOMEDIR"
+if [ -n "$ALIAS_NAME" ] && [ "$ALIAS_NAME" != "-" ]; then
+  [[ "$ALIAS_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || die "별칭은 영문/숫자/_/- 만"
+  case "$ALIAS_NAME" in secure-access|secure-access-up|naver-vpn*|vpn) die "'$ALIAS_NAME' 은 다른 명령과 겹칩니다";; esac
+fi
+
+printf '\n╭─ 🛡  Secure Access 터미널 연결 설치 ──────────────\n'
+say "1) 앱 서명 확인"
+codesign --verify --deep --strict "$APP" || die "앱 서명 검증 실패 — 앱을 다시 설치하세요."
+team="$(codesign -dv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+[ "$team" = "$TEAM" ] || die "앱 서명 Team ID 가 다릅니다 ($team ≠ $TEAM)."
+ver="$(defaults read "$APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo ?)"
+say "   ✅ 서명 OK (Team $TEAM, 앱 $ver)"
+[ "$ver" = "1.2.7" ] || say "   ⚠️  이 도구는 앱 1.2.7 을 분석해 만들었습니다 — 로그인·정책 흐름이 바뀌었을 수 있어요."
+
+# 래퍼·클라이언트가 들어갈 폴더와 그 위가 사용자 쓰기 가능하면 NOPASSWD 가 root 셸이 된다
+for d in "$PREFIX" "$SBIN" "$BIN" "$SUDOERSD"; do
+  [ ! -e "$d" ] || { [ "$(stat -f %u "$d")" = 0 ] && case "$(stat -f %Lp "$d")" in *[2367]?|*?[2367]) false;; *) true;; esac; } \
+    || die "$d 가 root 전용이 아닙니다 (Intel Homebrew 의 /usr/local 등) — 설치를 멈춥니다."
+done
+
+say "2) 관리자 권한 — 맥 로그인 암호를 물을 수 있습니다 (VPN 암호 아님)"
+sudo -v || die "sudo 인증 실패 (터미널에서 직접 'make install' 하세요)"
+
+STAGE="$(mktemp -d /tmp/secure-access-install.XXXXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+for f in $FILES; do cp -p "$VPN/$f" "$STAGE/$f"; done
+sudo install -d -o root -g wheel -m 0755 "$PREFIX/libexec" "$LIBROOT" "$LIBEXEC"
+for f in $FILES; do
+  mode=0644; case "$f" in openvpn|dns-updown) mode=0755;; esac
+  sudo install -o root -g wheel -m "$mode" "$STAGE/$f" "$LIBEXEC/$f"
+done
+# 복사본 검증: 서명된 바이너리는 Team ID 로, 나머지는 (서명이 확인된) 앱의 파일과 해시 비교
+for f in openvpn MCProvider.dylib libMagicCrypto.dylib libssl.3.dylib libcrypto.3.dylib liblz4.1.dylib liblzo2.2.dylib; do
+  codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM\"" "$LIBEXEC/$f" \
+    || die "복사본 서명 검증 실패: $f"
+done
+codesign --verify --deep --strict "$APP" || die "복사 중 앱이 바뀌었습니다 — 다시 설치하세요."
+for f in $FILES; do
+  [ "$(shasum -a 256 < "$VPN/$f")" = "$(shasum -a 256 < "$LIBEXEC/$f")" ] || die "복사본 해시 불일치: $f"
+done
+printf 'app_version=%s\n' "$ver" | sudo tee "$LIBROOT/VERSION" >/dev/null
+say "   ✅ openvpn 복사본  $LIBEXEC (root 소유)"
+
+GEN="$STAGE/secure-access-up"
+sed -e "s#@USER@#$REALUSER#g" -e "s#@HOME@#$HOMEDIR#g" -e "s#@LIBEXEC@#$LIBEXEC#g" "$PROJ/sbin/secure-access-up.in" > "$GEN"
+bash -n "$GEN"
+sudo install -o root -g wheel -m 0755 "$GEN" "$SBIN/secure-access-up"
+say "   ✅ root 래퍼       $SBIN/secure-access-up"
+
+GEN="$STAGE/sudoers"
+sed "s#@USER@#$REALUSER#g" "$PROJ/etc/secure-access.sudoers.in" > "$GEN"
+sudo visudo -cf "$GEN" >/dev/null || die "sudoers 문법 오류"
+sudo install -o root -g wheel -m 0440 "$GEN" "$SUDOERSD/secure-access"
+say "   ✅ sudoers         $SUDOERSD/secure-access (--up/--down/--cleanup 만)"
+
+sudo install -o root -g wheel -m 0755 "$PROJ/bin/secure-access" "$BIN/secure-access"
+say "   ✅ 클라이언트      $BIN/secure-access"
+if [ -n "$ALIAS_NAME" ] && [ "$ALIAS_NAME" != "-" ]; then
+  if [ -e "$BIN/$ALIAS_NAME" ] && [ "$(readlink "$BIN/$ALIAS_NAME" 2>/dev/null)" != "secure-access" ]; then
+    say "   ⚠️  $BIN/$ALIAS_NAME 이 이미 있어 별칭을 만들지 않았습니다"
+  else
+    sudo ln -sf secure-access "$BIN/$ALIAS_NAME"; say "   ✅ 별칭            $BIN/$ALIAS_NAME"
+  fi
+fi
+[ -f "$HOME/.config/secure-access/config" ] || say "⚠️  설정이 없습니다 — 'make setup' 을 하세요."
+printf '╰─ 🎉 설치 완료 — 연결: secure-access ─────────────\n\n'

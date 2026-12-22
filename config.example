@@ -1,0 +1,5 @@
+# secure-access 설정 예시 — 보통 'make setup' 이 만든다.
+# 위치: ~/.config/secure-access/config (0600)
+REGION="capital"        # capital | southern | pub-kr | pub-jp | pub-sg | fin-kr  (앱의 '클라우드 · 리전')
+ACCESS_KEY="your-key"   # 앱 로그인 화면의 '접속 키' (8~18자 영소문자·숫자·-). 비밀번호 아님.
+TARGET=""               # (선택) 기본 접속 대상 이름 또는 type:id. 비우면 하나일 때 자동, 여럿이면 물어봄

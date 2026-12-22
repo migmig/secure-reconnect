@@ -4,3 +4,6 @@ auth-file*
 *.log
 config
 .scratch/
+__pycache__/
+*.pyc
+*.tmp

@@ -1,0 +1,395 @@
+"""secure-access 클라이언트 테스트 — 가짜 Secure Access 서버로 전체 흐름을 돌린다.
+실제 서버·SSO·openvpn·sudo 는 건드리지 않는다."""
+import base64
+import contextlib
+import datetime as dt
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import socket
+import stat
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+TMP = tempfile.mkdtemp(prefix="sa-test-")
+os.environ.update({
+    "SA_CONF_DIR": TMP + "/conf", "SA_PROF_DIR": TMP + "/prof", "SA_RUN_DIR": TMP + "/run",
+    "SA_WRAPPER": ROOT + "/sbin/secure-access-up.in", "SA_OVPN_LOG": TMP + "/openvpn.log",
+    "SA_REDIRECT_PORT": str(free_port()), "NO_COLOR": "1",
+})
+loader = importlib.machinery.SourceFileLoader("sa", ROOT + "/bin/secure-access")
+spec = importlib.util.spec_from_loader("sa", loader)
+sa = importlib.util.module_from_spec(spec)
+loader.exec_module(sa)
+
+TOKEN = "tok-" + "x" * 40
+ACCESS_KEY = "test-key-01"
+USER_ID = "gcuser01"
+# 실제 프로필과 같은 지시어 구성(값은 가짜)
+PROFILE = """client
+dev tun
+proto tcp4-client
+remote vpn.example.com 443
+auth-user-pass
+auth-nocache
+management 127.0.0.1 7501
+pull-filter ignore "peer-id"
+verb 4       # ( comment )
+<ca>
+-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+</ca>
+"""
+
+
+def role_token(**claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return "h." + body + ".s"
+
+
+class Fake:
+    """가짜 Secure Access 관리 서버 상태."""
+
+    def __init__(self):
+        self.calls, self.challenge, self.fail_reports, self.revoked = [], None, [], 0
+        self.role = {"is_sa": True, "is_tenant_admin": False, "non_connected": False, "appeal_status": 0}
+        self.policy = {"policies": {"device_security": None, "app_control": None, "time_region": None},
+                       "mac_address": [], "global_policy": {"session_traffic": {}}}
+        self.sources = [{"target_type": "account", "target_id": "acc-123", "name": "개발망"}]
+
+
+def make_server(fake):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n) or b"{}")
+
+        def _authed(self):
+            return self.headers.get("Authorization") == "Bearer " + TOKEN
+
+        def do_POST(self):
+            p, body = self.path, self._body()
+            fake.calls.append(("POST", p, body))
+            if p == "/accapi/api/v1/tenant/getinfo":
+                if body.get("secure_access_key") != ACCESS_KEY:
+                    return self._send(404, {"err_msg": "not found"})
+                return self._send(200, {"sso_tenant_id": "tid-1", "sso_client_id": "cid-1"})
+            if p == "/accapi/api/v1/tenant/sso/token":
+                ok = (body.get("code") == "the-code" and body.get("application_type") == "sa-agent"
+                      and body.get("redirect_uri") == sa.REDIRECT_URI
+                      and base64.urlsafe_b64encode(hashlib.sha256(body["code_verifier"].encode()).digest()).decode().rstrip("=") == fake.challenge)
+                return self._send(200, {"access_token": TOKEN}) if ok else self._send(400, {"err_msg": "bad pkce"})
+            if p == "/accapi/api/v1/tenant/sso/userinfo":
+                if not self._authed():
+                    return self._send(401, {})
+                return self._send(200, {"user_id": USER_ID, "role_token": role_token(**fake.role)})
+            if p == "/accapi/api/v1/tenant/sso/revoke":
+                fake.revoked += 1
+                return self._send(200, {})
+            self._send(404, {})
+
+        def do_PUT(self):
+            body = self._body()
+            fake.calls.append(("PUT", self.path, body))
+            if self.path == "/accapi/api/v1/tenant/service/failcount" and self._authed():
+                fake.fail_reports.append(body)
+                return self._send(200, {"locked": False})
+            self._send(404, {})
+
+        def do_GET(self):
+            p = self.path
+            fake.calls.append(("GET", p, None))
+            if p == "/ctrapi/api/v1/public_ip":
+                return self._send(200, {"public_ip": "203.0.113.7"})
+            if not self._authed() or self.headers.get("TenantId") != "tid-1":
+                return self._send(401, {})
+            if p == "/ctrapi/api/v1/access_sources":
+                return self._send(200, {"sources": fake.sources})
+            if p == "/ctrapi/api/v1/access_sources/account/acc-123/policy":
+                return self._send(200, fake.policy)
+            if p == "/ctrapi/api/v1/server/time":
+                return self._send(200, {"serverTime": "2026-12-23T10:00:00.123456789+09:00"})
+            if p == "/ctrapi/api/v1/profile":
+                return self._send(200, {"ovpn_name": "tenant_0001.ovpn",
+                                        "ovpn_content": base64.b64encode(PROFILE.encode()).decode()})
+            self._send(404, {})
+
+    class S(http.server.ThreadingHTTPServer):
+        def server_bind(self):  # getfqdn 생략(느린 역방향 DNS)
+            import socketserver
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+    srv = S(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def browser(fake):
+    """가짜 브라우저: authorize URL 의 challenge 를 서버에 알리고, 리다이렉트 포트로 code 를 보낸다."""
+    def open_browser(url):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        assert q["redirect_uri"] == [sa.REDIRECT_URI] and q["code_challenge_method"] == ["S256"]
+        assert q["scope"] == ["profile groups"] and q["response_type"] == ["code"]
+        fake.challenge = q["code_challenge"][0]
+
+        def go():
+            urllib.request.urlopen(sa.REDIRECT_URI + "/?code=the-code&state=", timeout=5).read()
+        threading.Thread(target=go, daemon=True).start()
+    return open_browser
+
+
+class Probe:
+    """가짜 기기 상태. 기본은 모두 정상."""
+    def __init__(self, **kw):
+        self.fw, self.ss, self.locked, self.idle = True, True, False, 0
+        self.procs, self.usb_list, self.nic_list = ["Finder", "zsh"], [], [{"name": "en0", "status": "active"}]
+        self.mac_list = ["AA-BB-CC-DD-EE-FF"]
+        self.__dict__.update(kw)
+
+    def device(self):
+        return {"osType": "darwin", "osRelease": "27", "manufacturer": "Apple", "username": "migmig", "fullName": "Mig"}
+
+    def firewall(self):
+        return [{"name": "global", "enabled": self.fw}]
+
+    def screensaver_on(self):
+        if self.ss == "error":
+            raise RuntimeError("Command failed: defaults -currentHost read com.apple.screensaver idleTime\n"
+                               "Domain 'com.apple.screensaver' not found.")
+        return self.ss
+
+    def os_password_set(self):
+        return True
+
+    def processes(self):
+        return self.procs
+
+    def usb(self):
+        return self.usb_list
+
+    def nics(self):
+        return self.nic_list
+
+    def macs(self):
+        return self.mac_list
+
+    def idle_seconds(self):
+        return self.idle
+
+    def screen_locked(self):
+        return self.locked
+
+    def local_address_to(self, ip):
+        return "192.168.0.10"
+
+
+def device_policy(**os_policy):
+    return {"name": "단말 기본 요건", "device_accounts": [], "manufacturers": [],
+            "os_requirement": {"macos": {"allowed": True, "min_version": None}, "windows": {"allowed": True, "patches": []}},
+            "os_policy": dict({"firewall": False, "os_password": False, "screen_saver": False, "screen_lock": False}, **os_policy),
+            "media_control": {"allowed_nics": True, "allowed_usb": True}, "disconnect_on": {"public_ip_change": True}}
+
+
+class FlowTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.srv = make_server(self.fake)
+        os.makedirs(sa.CONF_DIR, exist_ok=True)
+        with open(sa.CONF, "w") as f:
+            f.write('REGION="capital"\nACCESS_KEY="%s"\nTARGET=""\nBASE_URL="http://127.0.0.1:%d"\n'
+                    % (ACCESS_KEY, self.srv.server_address[1]))
+        self._pre = sa.preflight
+        sa.preflight = lambda: None          # 이 맥의 실제 앱 세션 검사는 건너뛴다
+        self.launched, self.watch = [], []
+
+    def tearDown(self):
+        sa.preflight = self._pre
+        self.srv.shutdown()
+        self.srv.server_close()
+        sa.remove_conn_files()
+
+    def launcher(self):
+        st_a, st_p = os.stat(sa.AUTH), os.stat(sa.PROFILE)
+        self.launched.append({"auth": open(sa.AUTH).read(), "profile": open(sa.PROFILE).read(),
+                              "auth_mode": stat.S_IMODE(st_a.st_mode), "profile_mode": stat.S_IMODE(st_p.st_mode),
+                              "dir_mode": stat.S_IMODE(os.stat(sa.PROF_DIR).st_mode)})
+        return 0
+
+    def up(self, probe=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = sa.cmd_up([], open_browser=browser(self.fake), probe=probe or Probe(), launcher=self.launcher,
+                               waiter=lambda: ("CONNECTED", "10.255.0.9", "198.51.100.1", 1766451600),
+                               watcher=self.watch.append)
+            except sa.Fail as e:
+                print(e)
+                rc = 1
+        return rc, out.getvalue()
+
+    def test_connect_happy_path(self):
+        self.fake.policy["policies"]["device_security"] = device_policy(firewall=True, screen_saver=True)
+        rc, out = self.up()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.launched), 1)
+        L = self.launched[0]
+        # 인증 파일: 앱과 같은 형식, 토큰 원문은 없음
+        self.assertEqual(L["auth"], "%s:%s\n%s" % (ACCESS_KEY, USER_ID, hashlib.sha256(TOKEN.encode()).hexdigest()))
+        self.assertNotIn(TOKEN, L["auth"])
+        self.assertEqual((L["auth_mode"], L["profile_mode"], L["dir_mode"]), (0o600, 0o600, 0o700))
+        # 프로필: 서버 내용 + push-peer-info + 대상 setenv (앱의 save-ovpn 과 같음)
+        self.assertTrue(L["profile"].startswith(PROFILE.rstrip()))
+        self.assertTrue(L["profile"].rstrip().endswith(
+            "push-peer-info\nsetenv UV_ZT_TARGET_TYPE account\nsetenv UV_ZT_TARGET_ID acc-123"))
+        # 감시 프로세스로 넘기는 정보
+        self.assertEqual(self.watch[0]["token"], TOKEN)
+        self.assertEqual(self.watch[0]["source"]["target_id"], "acc-123")
+        # 연결 성공 시 토큰은 폐기하지 않는다(감시가 연결 종료 때 폐기)
+        self.assertEqual(self.fake.revoked, 0)
+        self.assertEqual(self.fake.fail_reports, [])
+        self.assertNotIn(TOKEN, out)
+        self.assertIn("10.255.0.9", out)
+
+    def test_firewall_violation_is_reported_and_blocks(self):
+        self.fake.policy["policies"]["device_security"] = device_policy(firewall=True)
+        rc, out = self.up(Probe(fw=False))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.fake.fail_reports, [{"user_id": USER_ID, "fail_count": 1,
+                                                   "fail_reason": ["활성 방화벽이 없습니다."]}])
+        self.assertEqual(self.fake.revoked, 1)
+        self.assertFalse(os.path.exists(sa.AUTH))
+        self.assertIn("활성 방화벽이 없습니다.", out)
+
+    def test_check_error_counts_as_violation_like_app(self):
+        # 12-22 앱 로그와 같은 경우: 화면보호기 설정 도메인이 없으면 '정책 검사 실패' 위반
+        self.fake.policy["policies"]["device_security"] = device_policy(screen_saver=True)
+        rc, _ = self.up(Probe(ss="error"))
+        self.assertEqual(rc, 1)
+        reason = self.fake.fail_reports[0]["fail_reason"][0]
+        self.assertTrue(reason.startswith("정책 검사에 실패했습니다. Command failed: defaults"), reason)
+
+    def test_locked_account_refused(self):
+        self.fake.role["appeal_status"] = 1
+        rc, out = self.up()
+        self.assertEqual(rc, 1)
+        self.assertIn("잠겨", out)
+        self.assertEqual(self.fake.revoked, 1)
+        self.assertFalse(any(c[1] == "/ctrapi/api/v1/profile" for c in self.fake.calls))
+
+    def test_unknown_access_key(self):
+        with open(sa.CONF, "a") as f:
+            f.write('ACCESS_KEY="wrong-key-9"\n')
+        rc, out = self.up()
+        self.assertEqual(rc, 1)
+        self.assertIn("접속 키를 찾을 수 없습니다", out)
+
+    def test_time_policy_deny_all_blocks(self):
+        self.fake.policy["policies"]["time_region"] = {"name": "t", "action": "deny",
+                                                       "conditions": {"weekdays": [], "date_range": None, "countries": ["KR"]}}
+        rc, out = self.up()
+        self.assertEqual(rc, 1)
+        self.assertIn("접속이 차단된 시간 정책입니다.", out)
+
+    def test_hostile_target_id_refused(self):
+        self.fake.sources = [{"target_type": "account", "target_id": "x $(id)", "name": "bad"}]
+        rc, out = self.up()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.launched, [])
+
+
+class PolicyTest(unittest.TestCase):
+    def ctx(self, probe=None):
+        return sa.AccessContext(probe or Probe(), None)
+
+    def test_time_allow_window(self):
+        tr = {"action": "allow", "conditions": {"weekdays": [{"weekday": "WED", "from": "09:00", "to": "18:00"}], "date_range": None}}
+        wed10 = dt.datetime(2026, 12, 23, 10, 0)   # 수요일
+        wed19 = dt.datetime(2026, 12, 23, 19, 0)
+        self.assertEqual(sa.judge_time(tr, wed10)[0], False)
+        v, labels, by_time = sa.judge_time(tr, wed19)
+        self.assertEqual((v, labels, by_time), (True, ["weekdayTime"], True))
+
+    def test_time_24_00_is_end_of_day(self):
+        tr = {"action": "allow", "conditions": {"weekdays": [{"weekday": "WED", "from": "00:00", "to": "24:00"}], "date_range": None}}
+        self.assertFalse(sa.judge_time(tr, dt.datetime(2026, 12, 23, 23, 59))[0])
+
+    def test_server_time_nanoseconds(self):
+        t = sa.parse_server_time("2026-12-23T10:00:00.123456789+09:00")
+        self.assertEqual(t.astimezone(dt.timezone(dt.timedelta(hours=9))).hour, 10)
+
+    def test_device_checks(self):
+        ds = device_policy(firewall=True, screen_saver=True, screen_lock=True)
+        ds["os_requirement"]["macos"]["min_version"] = {"os_build": 28, "name": "macOS", "version": "28"}
+        ds["device_accounts"] = ["someone-else"]
+        ds["media_control"] = {"allowed_nics": False, "allowed_usb": False}
+        probe = Probe(fw=False, ss=False, locked=True, usb_list=[{"class": "Net", "name": "en7"}],
+                      nic_list=[{"name": "en0", "status": "active"}, {"name": "en7", "status": "active"}])
+        pol = {"policies": {"device_security": ds, "app_control": None, "time_region": None}, "mac_address": [],
+               "global_policy": {"session_traffic": {}}}
+        v = sa.violations(self.ctx(probe).check_all(pol, False, None))
+        for m in ["기기계정명이 허용되지 않았습니다.", "허용된 OS 버전보다 낮습니다. (macOS 28 이상)",
+                  "활성 방화벽이 없습니다.", "화면 보호기가 설정되어있지 않습니다.", "화면 잠금 상태입니다.",
+                  "다수의 NIC가 활성 상태입니다. en0,en7", "USB 디스크 혹은 NIC가 연결 되어있습니다. en7"]:
+            self.assertIn(m, v)
+
+    def test_app_control_and_mac(self):
+        ac = {"name": "a", "apps": [{"os_type": "macos", "process_name": "TeamViewer.app", "app_name": "TeamViewer", "mode": "block"},
+                                    {"os_type": "macos", "process_name": "V3Agent", "app_name": "V3", "mode": "required"},
+                                    {"os_type": "windows", "process_name": "x.exe", "app_name": "X", "mode": "required"}]}
+        pol = {"policies": {"device_security": None, "app_control": ac, "time_region": None},
+               "mac_address": ["11-22-33-44-55-66"], "global_policy": {"session_traffic": {"max_idle_enable": True, "max_idle_time": 5}}}
+        v = sa.violations(self.ctx(Probe(procs=["teamviewer"], idle=301)).check_all(pol, False, None))
+        self.assertEqual(sorted(v), sorted(["허용되지 않은 프로세스입니다. TeamViewer", "필수 어플리케이션이 미실행 중입니다. V3",
+                                            "허용된 기기가 아닙니다. (MAC address)", "자리비움 시간이 초과되었습니다. (5분)"]))
+
+    def test_no_policy_no_checks(self):
+        pol = {"policies": {"device_security": None, "app_control": None, "time_region": None}, "mac_address": [],
+               "global_policy": {"session_traffic": {}}}
+        self.assertEqual(sa.violations(self.ctx(Probe(fw=False, ss="error")).check_all(pol, False, None)), [])
+
+    def test_pkce_and_auth_text(self):
+        v, c = sa.pkce()
+        self.assertEqual(len(v), 56)
+        self.assertTrue(v.isalnum())
+        self.assertEqual(c, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).decode().rstrip("="))
+        self.assertEqual(sa.auth_text("k-12345678", "u", "t"), "k-12345678:u\n" + hashlib.sha256(b"t").hexdigest())
+
+    def test_ps_classification(self):
+        self.assertEqual(sa.LIBEXEC + "/openvpn", "/usr/local/libexec/secure-access/bin/openvpn")
+        # naver-vpn 의 'pkill -f vpn/openvpn' 패턴과 겹치지 않는 경로
+        self.assertNotIn("vpn/openvpn", sa.LIBEXEC + "/openvpn")
+
+
+if __name__ == "__main__":
+    unittest.main()
