@@ -162,6 +162,27 @@ def load_config(path=None):
     return cfg
 
 
+def update_config(updates):
+    """설정 파일에서 주어진 키만 바꾼다(다른 줄·주석은 그대로, 없는 키는 끝에 추가)."""
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = ["# secure-access 설정 — make setup 으로 생성"]
+    left = {k: re.sub(r'["\x00-\x1f\x7f]', "", str(v)) for k, v in updates.items()}
+    new = dict(left)
+    out = []
+    for raw in lines:
+        m = re.match(r"^\s*([A-Z_][A-Z0-9_]*)\s*=", raw)
+        if m and m.group(1) in new:
+            if m.group(1) in left:
+                out.append('%s="%s"' % (m.group(1), left.pop(m.group(1))))
+            continue                      # 같은 키가 또 있으면 하나만 남긴다
+        out.append(raw)
+    out += ['%s="%s"' % kv for kv in left.items()]
+    write_private(CONF, "\n".join(out) + "\n")
+
+
 def app_prefs():
     """앱이 저장한 지역·접속 키(prefs.json). 없으면 {}."""
     try:
@@ -1078,25 +1099,45 @@ def watcher_pid():
 
 
 # ───────────────────────── 명령: up ─────────────────────────
-def pick_source(sources, want):
+def source_key(s):
+    return "%s:%s" % (s.get("target_type"), s.get("target_id"))
+
+
+def pick_source(sources, want="", saved=""):
+    """want: 명령줄에서 지정한 대상(없으면 실패). saved: 지난번 대상(목록에서 사라졌으면 다시 고른다)."""
     if not sources:
         raise Fail("접속할 수 있는 대상이 없습니다 (관리자에게 문의).")
-    if want:
-        for s in sources:
-            if want in (s.get("name"), "%s:%s" % (s.get("target_type"), s.get("target_id")), str(s.get("target_id"))):
+    for w in (want, saved):
+        for s in sources if w else []:
+            if w in (source_key(s), s.get("name"), str(s.get("target_id"))):
                 return s
-        raise Fail("설정한 접속 대상(TARGET=%s)을 찾을 수 없습니다." % want)
+        if w and w == want:
+            raise Fail("접속 대상 '%s' 을(를) 찾을 수 없습니다. 가능한 대상: %s"
+                       % (want, ", ".join(str(s.get("name") or source_key(s)) for s in sources)))
+    if saved:
+        line("⚠️  저장된 접속 대상이 목록에 없습니다 — 다시 고릅니다.")
     if len(sources) == 1:
         return sources[0]
-    line("📋 접속 대상을 고르세요:")
+    line("📋 접속 대상을 고르세요 %s" % dim("(연결되면 저장해 다음부터 묻지 않습니다)"))
     for i, s in enumerate(sources, 1):
         line("   %d) %s %s" % (i, s.get("name") or s.get("target_id"), dim("(%s)" % s.get("target_type"))))
     if not sys.stdin.isatty():
-        raise Fail("대상이 여러 개입니다 — 설정에 TARGET 을 지정하세요.")
-    a = input("%s│%s  번호: " % (C["d"], C["r"])).strip()
-    if not a.isdigit() or not 1 <= int(a) <= len(sources):
-        raise Fail("잘못된 번호")
-    return sources[int(a) - 1]
+        raise Fail("대상이 여러 개입니다 — 'secure-access up 대상이름' 으로 지정하세요.")
+    for _ in range(3):                    # 번호를 잘못 눌러도 로그인을 다시 하지 않게
+        a = input("%s│%s  번호: " % (C["d"], C["r"])).strip()
+        if a.isdigit() and 1 <= int(a) <= len(sources):
+            return sources[int(a) - 1]
+        line("1~%d 사이 번호를 입력하세요." % len(sources))
+    raise Fail("잘못된 번호")
+
+
+def save_target(src):
+    """연결에 성공한 대상을 기억한다. 저장 실패가 연결을 망치면 안 된다."""
+    try:
+        update_config({"TARGET": source_key(src), "TARGET_NAME": src.get("name") or ""})
+        line("💾 다음부터 이 대상으로 바로 연결 %s" % dim("(바꾸기: secure-access select)"))
+    except OSError as e:
+        line("⚠️  접속 대상을 저장하지 못했습니다: %s" % e)
 
 
 def preflight():
@@ -1152,6 +1193,9 @@ def show_log_tail(n=25):
 
 
 def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter=None, watcher=None):
+    args = list(args)
+    select = any(a in ("-s", "--select") for a in args)
+    args = [a for a in args if a not in ("-s", "--select")]
     cfg = load_config()
     if cfg is None:
         raise Fail("설정이 없습니다: %s — 'make setup' 을 먼저 하세요." % CONF)
@@ -1169,7 +1213,7 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
     try:
         line("✅ 로그인 · 사용자 %s" % mask(sess.user_id))
         try:
-            src = pick_source(sess.sources(), (args[0] if args else "") or cfg.get("TARGET", ""))
+            src = pick_source(sess.sources(), args[0] if args else "", "" if select else cfg.get("TARGET", ""))
         except ApiError as e:
             raise Fail("접속 대상 조회 실패: %s" % (e.err_msg or e))
         extra = peer_info_lines(src)
@@ -1221,6 +1265,8 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
         payload = {"access_key": key, "tid": sess.tid, "cid": sess.cid, "token": sess.token,
                    "user_id": sess.user_id, "source": src, "policy": policy, "started": started}
         (watcher or start_watcher)(payload)
+        if source_key(src) != cfg.get("TARGET"):
+            save_target(src)
         line("✅ 연결 완료 — %s%s%s %s" % (C["g"] + C["b"], st[1], C["r"], dim("(터널 IP)")))
         line("🛡  정책 감시 시작 %s" % dim("(60초마다 재검사, 위반·시간 초과면 자동 해제)"))
         fbot()
@@ -1286,7 +1332,7 @@ def cmd_status(_args):
         rg = cfg.get("REGION", "capital")
         row("ok" if ACCESS_KEY_RE.match(cfg.get("ACCESS_KEY", "")) else "no", "config",
             "지역 %s · 접속 키 %s%s" % (REGIONS.get(rg, ("", "", "", rg))[3], mask(cfg.get("ACCESS_KEY", "")),
-                                    (" · 대상 " + cfg["TARGET"]) if cfg.get("TARGET") else ""))
+                                    (" · 대상 " + (cfg.get("TARGET_NAME") or cfg["TARGET"])) if cfg.get("TARGET") else ""))
     line()
     line("%s🌐 연결%s" % (C["b"] + C["c"], C["r"]))
     procs = ps_openvpn()
@@ -1354,6 +1400,11 @@ def cmd_check(_args, probe=None):
     return 0
 
 
+def cmd_select(args):
+    """저장된 대상을 무시하고 다시 골라 연결한다."""
+    return cmd_up(["--select"] + list(args))
+
+
 def cmd_setup(_args):
     prefs = app_prefs()
     cfg = load_config() or {}
@@ -1373,10 +1424,13 @@ def cmd_setup(_args):
     key = ask("접속 키" + src, def_key, mask(def_key))
     if not ACCESS_KEY_RE.match(key):
         raise Fail("접속 키는 8~18자의 영소문자·숫자·- 입니다.")
-    target = ask("기본 접속 대상 (비우면 매번 선택/하나면 자동)", cfg.get("TARGET", ""))
-    body = ('# secure-access 설정 — make setup 으로 생성\n'
-            'REGION="%s"\nACCESS_KEY="%s"\nTARGET="%s"\n') % (region, key, target.replace('"', ""))
-    write_private(CONF, body)
+    old = cfg.get("TARGET", "")
+    target = ask("접속 대상 (비우면 %s)" % ("그대로, - 는 지우고 다시 선택" if old else "첫 연결 때 고른 것을 저장"),
+                 old, cfg.get("TARGET_NAME") or old)
+    new = {"REGION": region, "ACCESS_KEY": key, "TARGET": "" if target == "-" else target}
+    if target != old:
+        new["TARGET_NAME"] = ""
+    update_config(new)
     line("✅ 저장: %s" % CONF)
     fbot()
     return 0
@@ -1385,6 +1439,7 @@ def cmd_setup(_args):
 USAGE = """사용법:
   secure-access            연결 (브라우저 SSO 로그인 → 기기 정책 검사 → VPN)
   secure-access up [대상]  연결 (대상 이름 또는 type:id 지정)
+  secure-access select     접속 대상을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
   secure-access down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
   secure-access status     설치·설정·연결 상태 (앱 세션도 표시)
   secure-access check      이 맥의 기기 정책 항목 점검 (로그인 없음)
@@ -1396,7 +1451,8 @@ def main(argv):
     cmd = argv[0] if argv else "up"
     rest = argv[1:]
     table = {"up": cmd_up, "connect": cmd_up, "down": cmd_down, "stop": cmd_down, "disconnect": cmd_down,
-             "status": cmd_status, "st": cmd_status, "check": cmd_check, "setup": cmd_setup, "_watch": cmd_watch}
+             "status": cmd_status, "st": cmd_status, "check": cmd_check, "setup": cmd_setup,
+             "select": cmd_select, "_watch": cmd_watch}
     if cmd in ("help", "-h", "--help"):
         print(USAGE)
         return 0

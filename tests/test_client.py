@@ -15,6 +15,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 import urllib.request
 
@@ -245,11 +246,14 @@ class FlowTest(unittest.TestCase):
                               "dir_mode": stat.S_IMODE(os.stat(sa.PROF_DIR).st_mode)})
         return 0
 
-    def up(self, probe=None):
+    def up(self, probe=None, args=(), typed=None):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        keys = iter(typed or [])
+        tty = mock.Mock(isatty=lambda: typed is not None)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch("builtins.input", lambda *_: next(keys)), mock.patch.object(sa.sys, "stdin", tty):
             try:
-                rc = sa.cmd_up([], open_browser=browser(self.fake), probe=probe or Probe(), launcher=self.launcher,
+                rc = sa.cmd_up(list(args), open_browser=browser(self.fake), probe=probe or Probe(), launcher=self.launcher,
                                waiter=lambda: ("CONNECTED", "10.255.0.9", "198.51.100.1", 1766451600),
                                watcher=self.watch.append)
             except sa.Fail as e:
@@ -279,6 +283,58 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.fake.fail_reports, [])
         self.assertNotIn(TOKEN, out)
         self.assertIn("10.255.0.9", out)
+
+    def two_sources(self):
+        self.fake.sources = [{"target_type": "account", "target_id": "acc-999", "name": "운영망"},
+                             {"target_type": "account", "target_id": "acc-123", "name": "개발망"}]
+
+    def test_selected_target_is_remembered(self):
+        self.two_sources()
+        rc, out = self.up(typed=["9", "2"])            # 잘못된 번호 뒤 다시 입력
+        self.assertEqual(rc, 0, out)
+        cfg = sa.load_config()
+        self.assertEqual((cfg["TARGET"], cfg["TARGET_NAME"]), ("account:acc-123", "개발망"))
+        self.assertEqual((cfg["ACCESS_KEY"], cfg["REGION"]), (ACCESS_KEY, "capital"))   # 다른 설정은 그대로
+        self.assertIn("BASE_URL", cfg)
+        self.assertEqual(stat.S_IMODE(os.stat(sa.CONF).st_mode), 0o600)
+        rc, out = self.up()                            # 두 번째: 입력 없이 같은 대상
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("고르세요", out)
+        self.assertEqual(self.watch[1]["source"]["target_id"], "acc-123")
+
+    def test_select_asks_again(self):
+        self.two_sources()
+        sa.update_config({"TARGET": "account:acc-999"})
+        rc, out = self.up(args=["--select"], typed=["2"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sa.load_config()["TARGET"], "account:acc-123")
+
+    def test_vanished_saved_target_asks_again(self):
+        self.two_sources()
+        sa.update_config({"TARGET": "account:gone"})
+        rc, out = self.up(typed=["2"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("목록에 없습니다", out)
+        self.assertEqual(sa.load_config()["TARGET"], "account:acc-123")
+
+    def test_unknown_named_target_fails_and_keeps_saved(self):
+        self.two_sources()
+        sa.update_config({"TARGET": "account:acc-123"})
+        rc, out = self.up(args=["없는망"])
+        self.assertEqual(rc, 1)
+        self.assertIn("운영망", out)
+        self.assertEqual(sa.load_config()["TARGET"], "account:acc-123")
+
+    def test_failed_connect_does_not_save_target(self):
+        self.two_sources()
+        self.fake.policy["policies"]["device_security"] = device_policy(firewall=True)
+        rc, _ = self.up(Probe(fw=False), typed=["2"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(sa.load_config()["TARGET"], "")
+
+    def test_config_values_cannot_inject_lines(self):
+        sa.update_config({"TARGET_NAME": 'x"\nACCESS_KEY="evil-key-1'})
+        self.assertEqual(sa.load_config()["ACCESS_KEY"], ACCESS_KEY)
 
     def test_firewall_violation_is_reported_and_blocks(self):
         self.fake.policy["policies"]["device_security"] = device_policy(firewall=True)

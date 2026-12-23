@@ -7,6 +7,7 @@ NAVER CLOUD Secure Access 앱을 열지 않고 터미널에서 Secure Access(ZTN
 ```
 secure-access            # 연결: 브라우저 로그인 → 기기 정책 검사 → VPN
 secure-access status     # 상태 (앱으로 연결한 세션도 보여 줌)
+secure-access select     # 접속 대상을 다시 골라 연결
 secure-access down       # 터미널 세션 끊기 (앱 세션은 건드리지 않음)
 secure-access check      # 이 맥의 기기 정책 항목 점검 (로그인 없음)
 ```
@@ -48,9 +49,13 @@ openvpn 만 띄우면 이 검사를 건너뛰게 되므로, 이 도구는 앱과
 ```bash
 cd ~/work/secure-reconnect
 make setup      # 지역·접속 키 (앱 설정에서 기본값을 가져옴). 비밀번호는 묻지 않음
-make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. vpn 명령도 함께 연결 (다른 이름: ALIAS=sa, 없이: ALIAS=-)
+make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. 짧은 명령 이름을 물음(Enter = vpn)
 secure-access   # 브라우저가 열리면 NCP 로그인(서브 계정이면 '서브 계정 로그인') + 2차 인증
 ```
+
+설치할 때 짧은 명령 이름을 고릅니다. Enter 는 `vpn`, `-` 는 만들지 않음이고, `make install ALIAS=vpn` 처럼 미리 정하면 묻지 않습니다.
+접속 대상이 여럿이면 첫 연결 때 한 번 고르고, **연결된 대상은 저장돼 다음부터 묻지 않습니다**. 바꾸려면 `vpn select`.
+저장된 대상이 서버 목록에서 사라지면 다시 묻습니다.
 
 `vpn` 은 `secure-access` 의 별칭입니다(`vpn`, `vpn status`, `vpn down`). naver-vpn 이 쓰던 `vpn` 별칭은 넘겨받고,
 SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다. 이미 설치했다면 `make alias` 로 별칭만 바꿉니다(연결은 유지).
@@ -103,7 +108,8 @@ naver-vpn 의 openvpn 을 끄지 않습니다. 다만 **naver-vpn 쪽 래퍼는 
 
 | 명령 | 하는 일 |
 |---|---|
-| `secure-access` / `up [대상]` | 연결. 대상이 여럿이면 번호로 고르거나 설정 `TARGET` / 인자로 지정 |
+| `secure-access` / `up [대상]` | 연결. 저장된 대상으로 바로 연결하고, 없으면 번호로 고름. 인자로 지정해도 연결되면 저장 |
+| `select` | 저장된 대상을 무시하고 다시 골라 연결 |
 | `down` | 터미널 세션 끊기(관리 포트로 pid 확인 후 SIGTERM, 안 되면 래퍼). 감시 프로세스가 토큰 폐기·파일 정리 |
 | `status` | 설치·설정·연결. 앱 세션이면 "앱 세션 · utun · 시각" 으로 표시 |
 | `check` | 방화벽·화면보호기·화면 잠금·유휴·OS·USB·NIC 를 앱과 같은 명령으로 점검(읽기 전용) |

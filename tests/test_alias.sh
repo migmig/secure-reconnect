@@ -2,6 +2,8 @@
 # tools/alias.sh — 임시 폴더에서 sudo 없이 검사
 set -u
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT; pass=0; fail=0
+export RC="$T/zshrc"
+ask(){ printf %b "$1" | BIN="$T" bash tools/alias.sh --ask 2>/dev/null; }
 run(){ BIN="$T" SUDO= bash tools/alias.sh "$@" >/dev/null 2>&1; }
 ok(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "  ✅ $1"; else fail=$((fail+1)); echo "  ❌ $1 ($2 ≠ $3)"; fi; }
 run vpn; ok "설치 전에는 거부" $? 1
@@ -15,4 +17,13 @@ echo mine > "$T/other"; run other; ok "다른 파일은 거부" "$?-$(cat "$T/ot
 ln -s /bin/ls "$T/ll2"; run ll2; ok "다른 링크는 거부" "$?-$(readlink "$T/ll2")" 1-/bin/ls
 run naver-vpn; ok "naver-vpn 이름은 거부" $? 1
 run ../x; ok "경로는 거부" $? 1
+rm "$T/vpn"
+ok "묻기: Enter 는 vpn" "$(ask '\n')" vpn
+ok "묻기: 다른 이름" "$(ask 'sa\n')" sa
+ok "묻기: - 는 만들지 않음" "$(ask '-\n')" -
+ok "묻기: 겹치는 이름은 다시 물음" "$(ask 'other\nsa\n')" sa
+ok "묻기만으로는 바꾸지 않음" "$([ -e "$T/vpn" ] || [ -e "$T/sa" ] && echo made || echo none)" none
+run sa; ok "묻기: 기본값은 지금 별칭" "$(ask '\n')" sa
+echo "alias vpn='x'" > "$RC"
+ok "셸 alias 가 가리면 알림" "$(BIN="$T" SUDO= bash tools/alias.sh vpn | grep -c '먼저 실행')" 1
 echo "alias: $pass passed, $fail failed"; [ $fail = 0 ]
