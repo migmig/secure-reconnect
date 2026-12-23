@@ -3,7 +3,7 @@
 # tools/install.sh — 'make install' 이 호출. sudo 가 필요한 단계만 sudo 로 한다.
 #   1) 앱 서명 확인(Team ID) → 앱의 vpn 폴더를 root 소유 복사본으로 (/usr/local/libexec/secure-access/bin)
 #   2) root 래퍼 /usr/local/sbin/secure-access-up + /etc/sudoers.d/secure-access (정해진 인자만 NOPASSWD)
-#   3) 클라이언트 /usr/local/bin/secure-access (+ 선택 별칭: make install ALIAS=sa)
+#   3) 클라이언트 /usr/local/bin/secure-access + 별칭 vpn (다른 이름: ALIAS=sa, 없이: ALIAS=-)
 #
 set -euo pipefail
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,7 +15,7 @@ LIBROOT="$PREFIX/libexec/secure-access"
 LIBEXEC="$LIBROOT/bin"            # 경로에 'vpn/openvpn' 이 들어가지 않게 'bin' (naver-vpn 의 pkill 패턴과 안 겹침)
 SBIN="$PREFIX/sbin"; BIN="$PREFIX/bin"; SUDOERSD=/etc/sudoers.d
 REALUSER="$(id -un)"; HOMEDIR="$HOME"
-ALIAS_NAME="${ALIAS:-}"
+ALIAS_NAME="${ALIAS:-vpn}"
 FILES="openvpn dns-updown openssl.cnf MCProvider.dylib libMagicCrypto.dylib MagicCryptoV22.dll.lic libssl.3.dylib libcrypto.3.dylib liblz4.1.dylib liblzo2.2.dylib"
 
 say(){ printf '│  %s\n' "$*"; }
@@ -25,10 +25,6 @@ die(){ printf '❌ %s\n' "$*" >&2; exit 1; }
 [ -d "$VPN" ] || die "앱이 없습니다: $APP"
 [[ "$REALUSER" =~ ^[a-z_][a-z0-9_.-]*$ ]] || die "지원하지 않는 사용자명: $REALUSER"
 [[ "$HOMEDIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || die "지원하지 않는 홈 경로: $HOMEDIR"
-if [ -n "$ALIAS_NAME" ] && [ "$ALIAS_NAME" != "-" ]; then
-  [[ "$ALIAS_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || die "별칭은 영문/숫자/_/- 만"
-  case "$ALIAS_NAME" in secure-access|secure-access-up|naver-vpn*|vpn) die "'$ALIAS_NAME' 은 다른 명령과 겹칩니다";; esac
-fi
 
 printf '\n╭─ 🛡  Secure Access 터미널 연결 설치 ──────────────\n'
 say "1) 앱 서명 확인"
@@ -82,12 +78,8 @@ say "   ✅ sudoers         $SUDOERSD/secure-access (--up/--down/--cleanup 만)"
 
 sudo install -o root -g wheel -m 0755 "$PROJ/bin/secure-access" "$BIN/secure-access"
 say "   ✅ 클라이언트      $BIN/secure-access"
-if [ -n "$ALIAS_NAME" ] && [ "$ALIAS_NAME" != "-" ]; then
-  if [ -e "$BIN/$ALIAS_NAME" ] && [ "$(readlink "$BIN/$ALIAS_NAME" 2>/dev/null)" != "secure-access" ]; then
-    say "   ⚠️  $BIN/$ALIAS_NAME 이 이미 있어 별칭을 만들지 않았습니다"
-  else
-    sudo ln -sf secure-access "$BIN/$ALIAS_NAME"; say "   ✅ 별칭            $BIN/$ALIAS_NAME"
-  fi
+if [ "$ALIAS_NAME" != "-" ]; then
+  bash "$PROJ/tools/alias.sh" "$ALIAS_NAME" || say "⚠️  별칭 없이 설치했습니다"
 fi
 [ -f "$HOME/.config/secure-access/config" ] || say "⚠️  설정이 없습니다 — 'make setup' 을 하세요."
 printf '╰─ 🎉 설치 완료 — 연결: secure-access ─────────────\n\n'

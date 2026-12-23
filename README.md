@@ -48,9 +48,12 @@ openvpn 만 띄우면 이 검사를 건너뛰게 되므로, 이 도구는 앱과
 ```bash
 cd ~/work/secure-reconnect
 make setup      # 지역·접속 키 (앱 설정에서 기본값을 가져옴). 비밀번호는 묻지 않음
-make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. 별칭: make install ALIAS=sa
+make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. vpn 명령도 함께 연결 (다른 이름: ALIAS=sa, 없이: ALIAS=-)
 secure-access   # 브라우저가 열리면 NCP 로그인(서브 계정이면 '서브 계정 로그인') + 2차 인증
 ```
+
+`vpn` 은 `secure-access` 의 별칭입니다(`vpn`, `vpn status`, `vpn down`). naver-vpn 이 쓰던 `vpn` 별칭은 넘겨받고,
+SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다. 이미 설치했다면 `make alias` 로 별칭만 바꿉니다(연결은 유지).
 
 연결 전에 **앱으로 연결된 세션은 앱에서 끊어 두세요**. 둘 다 관리 포트 `127.0.0.1:7501` 을 쓰므로
 동시에 둘은 못 붙습니다(이 도구는 앱 세션을 절대 끊지 않고, 앱 세션이 있으면 연결을 거부합니다).
