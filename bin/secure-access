@@ -25,6 +25,7 @@ import re
 import secrets
 import socket
 import socketserver
+import ssl
 import string
 import subprocess
 import sys
@@ -57,6 +58,7 @@ WRAPPER = os.environ.get("SA_WRAPPER", "/usr/local/sbin/secure-access-up")
 RUN_DIR = os.environ.get("SA_RUN_DIR", "/var/run/secure-access")
 PIDFILE = RUN_DIR + "/openvpn.pid"
 OVPN_LOG = os.environ.get("SA_OVPN_LOG", "/var/log/secure-access/openvpn.log")
+SYSTEM_CA = "/etc/ssl/cert.pem"    # macOS 기본 CA 묶음 (root 소유)
 MGMT_PORT = 7501                 # 서버가 주는 프로필의 management 127.0.0.1 7501 (앱과 같음)
 REDIRECT_PORT = int(os.environ.get("SA_REDIRECT_PORT", "12312"))
 REDIRECT_URI = "http://127.0.0.1:%d" % REDIRECT_PORT   # SSO 에 등록된 값 그대로 (앱과 같음)
@@ -207,6 +209,8 @@ ACCESS_KEY_RE = re.compile(r"^[a-z0-9-]{8,18}$")   # 앱의 접속 키 규칙
 
 # ───────────────────────── HTTP ─────────────────────────
 class ApiError(Exception):
+    bad_cert = False                      # 서버 인증서 검증 실패
+
     def __init__(self, status, data, path, unreachable=False, reason=""):
         self.status, self.data, self.path, self.unreachable = status, data or {}, path, unreachable
         super().__init__("%s %s%s" % (path, status or "NO_RESPONSE", (" " + reason) if reason else ""))
@@ -220,12 +224,29 @@ class ApiError(Exception):
         return self.data.get("err_code") if isinstance(self.data, dict) else None
 
 
+def tls_context():
+    """인증서를 검증하는 TLS 설정. python.org 판 Python 은 'Install Certificates.command' 를 돌리기 전에는
+    신뢰 CA 가 하나도 없어 모든 서버를 거부하므로, 그때만 macOS 의 CA 묶음을 쓴다.
+    SSL_CERT_FILE/SSL_CERT_DIR 을 지정했으면 그 뜻을 그대로 따른다."""
+    ctx = ssl.create_default_context()
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return ctx
+    # capath 의 CA 는 접속할 때 읽혀 개수에 안 잡히므로 폴더가 있는지도 본다
+    if not ctx.cert_store_stats()["x509_ca"] and not ssl.get_default_verify_paths().capath:
+        try:
+            ctx.load_verify_locations(cafile=SYSTEM_CA)
+        except OSError:                   # ssl.SSLError 포함. CA 없이 두면 검증 실패로 끝난다(검증은 끄지 않음)
+            pass
+    return ctx
+
+
 class Api:
     """앱의 axios 설정과 같게: 10초 제한, GET·접속 실패·503 은 1초·3초 뒤 재시도.
     앱은 TLS 인증서 검증을 끄지만(NODE_TLS_REJECT_UNAUTHORIZED=0) 여기서는 검증한다."""
 
     def __init__(self, base, timeout=10, retries=(1, 3)):
         self.base, self.timeout, self.retries = base.rstrip("/"), timeout, retries
+        self.tls = tls_context()
 
     def call(self, method, path, body=None, token=None, tid=None, cid=None):
         headers = {"Accept": "application/json", "User-Agent": "secure-access/%s" % VERSION}
@@ -243,7 +264,7 @@ class Api:
         while True:
             req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                with urllib.request.urlopen(req, timeout=self.timeout, context=self.tls) as r:
                     raw = r.read()
                     return json.loads(raw) if raw.strip() else {}
             except urllib.error.HTTPError as e:
@@ -255,6 +276,7 @@ class Api:
                 retry = e.code == 503
             except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
                 err = ApiError(None, None, path, unreachable=True, reason=str(getattr(e, "reason", e)))
+                err.bad_cert = isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError)
                 retry = method == "GET" or isinstance(getattr(e, "reason", None), ConnectionRefusedError)
             if retry and attempt < len(self.retries):
                 time.sleep(self.retries[attempt])
@@ -369,6 +391,11 @@ class Session:
                 raise Fail("선택한 지역에서 접속 키를 찾을 수 없습니다.")
             if e.status == 429:
                 raise Fail("요청이 너무 많습니다. 5분 뒤 다시 하세요.")
+            if e.bad_cert:
+                raise Fail("서버 인증서를 검증하지 못했습니다 (접속 키 문제가 아님). "
+                           "Python 의 CA 설정이나 네트워크의 TLS 검사 장비를 확인하세요: %s" % e)
+            if e.unreachable:
+                raise Fail("관리 서버에 연결할 수 없습니다 (접속 키 문제가 아님): %s" % (e.err_msg or e))
             raise Fail("접속 키 확인 실패: %s" % (e.err_msg or e))
         self.tid, self.cid = info.get("sso_tenant_id", ""), info.get("sso_client_id", "")
         if not self.tid or not self.cid:
