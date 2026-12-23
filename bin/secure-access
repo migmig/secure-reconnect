@@ -37,6 +37,7 @@ import urllib.request
 VERSION = "0.1.0"
 APP_VERSION = "1.2.7"            # 분석한 앱 버전 — 앱이 바뀌면 동작을 다시 확인할 것
 
+PROG = os.path.basename(sys.argv[0]) or "secure-access"   # 안내문에 쓰는 이름: 실행한 이름 그대로 (vpn)
 HOME = os.path.expanduser("~")
 APP = "/Applications/NAVER Cloud Secure Access.app"
 APP_VPN = APP + "/Contents/Resources/vpn"
@@ -1122,7 +1123,7 @@ def pick_source(sources, want="", saved=""):
     for i, s in enumerate(sources, 1):
         line("   %d) %s %s" % (i, s.get("name") or s.get("target_id"), dim("(%s)" % s.get("target_type"))))
     if not sys.stdin.isatty():
-        raise Fail("대상이 여러 개입니다 — 'secure-access up 대상이름' 으로 지정하세요.")
+        raise Fail("대상이 여러 개입니다 — '%s up 대상이름' 으로 지정하세요." % PROG)
     for _ in range(3):                    # 번호를 잘못 눌러도 로그인을 다시 하지 않게
         a = input("%s│%s  번호: " % (C["d"], C["r"])).strip()
         if a.isdigit() and 1 <= int(a) <= len(sources):
@@ -1135,7 +1136,7 @@ def save_target(src):
     """연결에 성공한 대상을 기억한다. 저장 실패가 연결을 망치면 안 된다."""
     try:
         update_config({"TARGET": source_key(src), "TARGET_NAME": src.get("name") or ""})
-        line("💾 다음부터 이 대상으로 바로 연결 %s" % dim("(바꾸기: secure-access select)"))
+        line("💾 다음부터 이 대상으로 바로 연결 %s" % dim("(바꾸기: %s select)" % PROG))
     except OSError as e:
         line("⚠️  접속 대상을 저장하지 못했습니다: %s" % e)
 
@@ -1149,7 +1150,7 @@ def preflight():
         raise Fail("설치된 openvpn 복사본이 없습니다 — 'make install' 을 다시 하세요.")
     running = [k for _, k, _ in ps_openvpn()]
     if "cli" in running:
-        raise Fail("이미 터미널 세션이 연결돼 있습니다 — 'secure-access status' / 'secure-access down'.")
+        raise Fail("이미 터미널 세션이 연결돼 있습니다 — '%s status' / '%s down'." % (PROG, PROG))
     if "app" in running:
         raise Fail("앱이 연결한 Secure Access 세션이 있습니다 — 앱에서 먼저 연결을 끊으세요.")
     try:
@@ -1354,7 +1355,7 @@ def cmd_status(_args):
             row("ok", "watch", "pid %d · 대상 %s · 마지막 검사 %s %s" % (wp, s.get("target"), s.get("last_check") or "-",
                                                                    dim(s.get("last_result") or "")))
         else:
-            row("no", "watch", "감시 프로세스 없음 — 정책 재검사가 안 됩니다. 'secure-access down' 뒤 다시 연결하세요.")
+            row("no", "watch", "감시 프로세스 없음 — 정책 재검사가 안 됩니다. '%s down' 뒤 다시 연결하세요." % PROG)
     if "app" in kinds:
         dev, done = tun_from_log(APP_LOG)
         ip = iface_ip(dev)
@@ -1370,7 +1371,7 @@ def cmd_status(_args):
     if connected:
         line("%s🟢 Secure Access 연결됨%s" % (C["g"] + C["b"], C["r"]))
     else:
-        line("%s🔴 Secure Access 연결 안 됨%s  %s" % (C["red"] + C["b"], C["r"], dim("→ secure-access 로 연결")))
+        line("%s🔴 Secure Access 연결 안 됨%s  %s" % (C["red"] + C["b"], C["r"], dim("→ %s 로 연결" % PROG)))
     fbot()
     return 0
 
@@ -1437,14 +1438,14 @@ def cmd_setup(_args):
 
 
 USAGE = """사용법:
-  secure-access            연결 (브라우저 SSO 로그인 → 기기 정책 검사 → VPN)
-  secure-access up [대상]  연결 (대상 이름 또는 type:id 지정)
-  secure-access select     접속 대상을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
-  secure-access down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
-  secure-access status     설치·설정·연결 상태 (앱 세션도 표시)
-  secure-access check      이 맥의 기기 정책 항목 점검 (로그인 없음)
-  secure-access setup      설정 (지역·접속 키)
-  secure-access help       도움말"""
+  {0}            연결 (브라우저 SSO 로그인 → 기기 정책 검사 → VPN)
+  {0} up [대상]  연결 (대상 이름 또는 type:id 지정)
+  {0} select     접속 대상을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
+  {0} down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
+  {0} status     설치·설정·연결 상태 (앱 세션도 표시)
+  {0} check      이 맥의 기기 정책 항목 점검 (로그인 없음)
+  {0} setup      설정 (지역·접속 키)
+  {0} help       도움말""".format(PROG)
 
 
 def main(argv):

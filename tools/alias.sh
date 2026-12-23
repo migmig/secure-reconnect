@@ -3,20 +3,13 @@
 #   naver-vpn 이 쓰던 별칭 링크(NAME → naver-vpn)는 넘겨받는다. naver-vpn 명령 자체와 다른 파일은 건드리지 않는다.
 #   실행 중인 연결에는 영향이 없다(링크 하나만 바꿈).
 set -euo pipefail
-#   --ask : 설치 전에 이름을 묻고 쓸 수 있는지 확인해 표준 출력으로 돌려준다 ('-' 는 만들지 않음). 아무것도 바꾸지 않는다.
+#   --default : 설치 때 쓸 이름을 표준 출력으로 (이미 만든 별칭이 있으면 그 이름, 없으면 vpn). 아무것도 바꾸지 않는다.
 #   --check NAME : 쓸 수 있는 이름인지만 확인
 BIN="${BIN:-/usr/local/bin}"; SUDO="${SUDO-sudo}"; RC="${RC:-$HOME/.zshrc}"
 die(){ printf '❌ %s\n' "$*" >&2; exit 1; }
-if [ "${1:-}" = --ask ]; then
-  def=vpn
-  for a in "$BIN"/*; do [ "$(readlink "$a" 2>/dev/null || true)" != secure-access ] || { def="$(basename "$a")"; break; }; done
-  for _ in 1 2 3; do
-    printf '│  › 짧은 명령 이름 [%s] (- 는 만들지 않음): ' "$def" >&2
-    read -r a || { echo >&2; die "입력이 끝났습니다"; }
-    a="${a:-$def}"
-    if [ "$a" = - ] || bash "$0" --check "$a"; then echo "$a"; exit 0; fi
-  done
-  die "이름을 정하지 못했습니다"
+if [ "${1:-}" = --default ]; then
+  for a in "$BIN"/*; do [ "$(readlink "$a" 2>/dev/null || true)" != secure-access ] || { basename "$a"; exit 0; }; done
+  echo vpn; exit 0
 fi
 CHECK=; if [ "${1:-}" = --check ]; then CHECK=1; shift; fi
 NAME="${1:-vpn}"

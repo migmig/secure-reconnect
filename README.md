@@ -1,16 +1,18 @@
-# NAVER Cloud Secure Access 터미널 연결 (`secure-access`)
+# NAVER Cloud Secure Access 터미널 연결 (`vpn`)
 
 NAVER CLOUD Secure Access 앱을 열지 않고 터미널에서 Secure Access(ZTNA) VPN 에 연결합니다.
 `naver-vpn-reconnect`(SSL VPN)와 같은 생각으로 만들었지만, Secure Access 는 로그인 방식이 달라서
 **비밀번호 + 문자 OTP 대신 브라우저 SSO(NCP 로그인 + 2차 인증)** 를 씁니다.
 
 ```
-secure-access            # 연결: 브라우저 로그인 → 기기 정책 검사 → VPN
-secure-access status     # 상태 (앱으로 연결한 세션도 보여 줌)
-secure-access select     # 접속 대상을 다시 골라 연결
-secure-access down       # 터미널 세션 끊기 (앱 세션은 건드리지 않음)
-secure-access check      # 이 맥의 기기 정책 항목 점검 (로그인 없음)
+vpn            # 연결: 브라우저 로그인 → 기기 정책 검사 → VPN
+vpn status     # 상태 (앱으로 연결한 세션도 보여 줌)
+vpn select     # 접속 대상을 다시 골라 연결
+vpn down       # 터미널 세션 끊기 (앱 세션은 건드리지 않음)
+vpn check      # 이 맥의 기기 정책 항목 점검 (로그인 없음)
 ```
+
+`vpn` 은 기본으로 설치되는 이름이고, 원래 이름 `secure-access` 로도 똑같이 실행됩니다.
 
 ## 될까? — 됩니다 (앱 1.2.7 코드로 확인)
 
@@ -40,25 +42,34 @@ openvpn 만 띄우면 이 검사를 건너뛰게 되므로, 이 도구는 앱과
 위반이면 앱처럼 서버에 실패를 보고한 뒤 연결하지 않습니다. 연결 중에도 감시 프로세스가 60초마다
 다시 검사해 위반·허용 시간 종료·최대 세션 시간·트래픽 한도에 걸리면 끊습니다.
 
-> ⚠️ 위반이 보고되면 앱과 똑같이 **계정이 잠기고 소명이 필요**할 수 있습니다
-> (이 맥의 앱 로그에도 12-22 "활성 방화벽이 없습니다" → 잠김 기록이 있습니다).
-> 연결 전에 `secure-access check` 로 방화벽·화면보호기 등을 먼저 확인하세요.
+> ⚠️ 위반이 보고되면 앱과 똑같이 **계정이 잠기고 소명이 필요**할 수 있습니다.
+> 연결 전에 `vpn check` 로 방화벽·화면보호기 등을 먼저 확인하세요.
 
 ## 처음 한 번
 
 ```bash
-cd ~/work/secure-reconnect
+git clone https://github.com/migmig/secure-reconnect && cd secure-reconnect
 make setup      # 지역·접속 키 (앱 설정에서 기본값을 가져옴). 비밀번호는 묻지 않음
-make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. 짧은 명령 이름을 물음(Enter = vpn)
-secure-access   # 브라우저가 열리면 NCP 로그인(서브 계정이면 '서브 계정 로그인') + 2차 인증
+make install    # 맥 관리자 암호 필요 — 아래 '설치되는 것' 참고. vpn 명령까지 설치됨
+vpn             # 브라우저가 열리면 NCP 로그인(서브 계정이면 '서브 계정 로그인') + 2차 인증
 ```
 
-설치할 때 짧은 명령 이름을 고릅니다. Enter 는 `vpn`, `-` 는 만들지 않음이고, `make install ALIAS=vpn` 처럼 미리 정하면 묻지 않습니다.
 접속 대상이 여럿이면 첫 연결 때 한 번 고르고, **연결된 대상은 저장돼 다음부터 묻지 않습니다**. 바꾸려면 `vpn select`.
 저장된 대상이 서버 목록에서 사라지면 다시 묻습니다.
 
-`vpn` 은 `secure-access` 의 별칭입니다(`vpn`, `vpn status`, `vpn down`). naver-vpn 이 쓰던 `vpn` 별칭은 넘겨받고,
-SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다. 이미 설치했다면 `make alias` 로 별칭만 바꿉니다(연결은 유지).
+### 명령 이름
+
+설치할 때 묻지 않고 `vpn` 으로 만듭니다(`/usr/local/bin/vpn` → `secure-access` 링크).
+
+| 하고 싶은 것 | 명령 |
+|---|---|
+| 다른 이름으로 설치 | `make install ALIAS=sa` |
+| 짧은 이름 없이 설치 | `make install ALIAS=-` |
+| 설치 뒤 이름만 추가·연결 (VPN 은 안 끊김) | `make alias` 또는 `make alias ALIAS=sa` |
+
+- 전에 다른 이름으로 설치했다면 다시 설치해도 그 이름을 유지합니다.
+- naver-vpn 이 쓰던 `vpn` 별칭은 넘겨받고, SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다.
+- `vpn` 이 다른 프로그램이면 덮어쓰지 않고 설치를 멈춥니다. 그때는 `ALIAS=` 로 다른 이름을 주세요.
 
 연결 전에 **앱으로 연결된 세션은 앱에서 끊어 두세요**. 둘 다 관리 포트 `127.0.0.1:7501` 을 쓰므로
 동시에 둘은 못 붙습니다(이 도구는 앱 세션을 절대 끊지 않고, 앱 세션이 있으면 연결을 거부합니다).
@@ -68,6 +79,7 @@ SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다. 이미 설치했�
 | 경로 | 내용 |
 |---|---|
 | `/usr/local/bin/secure-access` | 클라이언트 (Python 3, 표준 라이브러리만) |
+| `/usr/local/bin/vpn` | `secure-access` 링크 (기본 명령 이름) |
 | `/usr/local/libexec/secure-access/bin/` | 앱의 `vpn/` 폴더(openvpn·dns-updown·암호 모듈) **root 소유 복사본** |
 | `/usr/local/sbin/secure-access-up` | root 래퍼 |
 | `/etc/sudoers.d/secure-access` | 래퍼를 `--up` / `--down` / `--cleanup` 인자로만 암호 없이 |
@@ -75,7 +87,7 @@ SSL VPN 은 `naver-vpn` 으로 그대로 쓸 수 있습니다. 이미 설치했�
 | `~/Library/Application Support/secure-access/` | 연결 중에만 있는 프로필·인증 파일 (폴더 0700, 파일 0600) |
 | `/var/log/secure-access/openvpn.log` | openvpn 로그 (읽기 가능) |
 
-앱이 업데이트되면 `make install` 을 다시 하세요(`secure-access status` 가 복사본이 앱과 다르면 알려 줍니다).
+앱이 업데이트되면 `make install` 을 다시 하세요(`vpn status` 가 복사본이 앱과 다르면 알려 줍니다).
 
 ## root 래퍼는 어떻게 안전한가
 
@@ -100,7 +112,7 @@ NOPASSWD 래퍼가 임의 설정·스크립트를 root 로 돌리면 곧 root �
 
 ## naver-vpn 과 함께 쓸 때
 
-이름·설정 경로·sudoers 가 모두 다릅니다(`naver-vpn` ↔ `secure-access`). 이 도구의 `down`·연결은
+이름·설정 경로·sudoers 가 모두 다릅니다(`naver-vpn` ↔ `vpn`/`secure-access`). 이 도구의 `down`·연결은
 naver-vpn 의 openvpn 을 끄지 않습니다. 다만 **naver-vpn 쪽 래퍼는 `pkill -f 'vpn/openvpn'` 을 쓰므로
 `naver-vpn` 으로 연결하면 앱으로 연결한 Secure Access 세션이 끊깁니다** (이 도구로 연결한 세션은 안 끊김).
 
@@ -108,21 +120,22 @@ naver-vpn 의 openvpn 을 끄지 않습니다. 다만 **naver-vpn 쪽 래퍼는 
 
 | 명령 | 하는 일 |
 |---|---|
-| `secure-access` / `up [대상]` | 연결. 저장된 대상으로 바로 연결하고, 없으면 번호로 고름. 인자로 지정해도 연결되면 저장 |
-| `select` | 저장된 대상을 무시하고 다시 골라 연결 |
-| `down` | 터미널 세션 끊기(관리 포트로 pid 확인 후 SIGTERM, 안 되면 래퍼). 감시 프로세스가 토큰 폐기·파일 정리 |
-| `status` | 설치·설정·연결. 앱 세션이면 "앱 세션 · utun · 시각" 으로 표시 |
-| `check` | 방화벽·화면보호기·화면 잠금·유휴·OS·USB·NIC 를 앱과 같은 명령으로 점검(읽기 전용) |
-| `setup` | 지역·접속 키·기본 대상 |
+| `vpn` / `vpn up [대상]` | 연결. 저장된 대상으로 바로 연결하고, 없으면 번호로 고름. 인자로 지정해도 연결되면 저장 |
+| `vpn select` | 저장된 대상을 무시하고 다시 골라 연결 |
+| `vpn down` | 터미널 세션 끊기(관리 포트로 pid 확인 후 SIGTERM, 안 되면 래퍼). 감시 프로세스가 토큰 폐기·파일 정리 |
+| `vpn status` | 설치·설정·연결. 앱 세션이면 "앱 세션 · utun · 시각" 으로 표시 |
+| `vpn check` | 방화벽·화면보호기·화면 잠금·유휴·OS·USB·NIC 를 앱과 같은 명령으로 점검(읽기 전용) |
+| `vpn setup` | 지역·접속 키·기본 대상 |
 
 감시 기록은 `~/.config/secure-access/watch.log` 에 남습니다(토큰은 기록하지 않음).
 
-## 확인된 것 / 실제 로그인으로만 확인할 수 있는 것
+## 확인된 것
 
-- 확인됨: 앱 코드의 로그인·정책·프로필·인증 파일 형식, 서버 프로필이 허용 목록을 통과함(이 맥의 현재 프로필로 검사),
+- 실제로 확인됨(2026-12-23): 기본 브라우저 SSO 로그인, root 복사본 openvpn 으로 터널 연결, 연결 중 60초마다 재검사,
+  `vpn down` 으로 끊기와 토큰 폐기, `vpn select` 로 다시 연결.
+- 테스트로 확인됨: 앱 코드의 로그인·정책·프로필·인증 파일 형식, 서버 프로필이 허용 목록을 통과함(이 맥의 현재 프로필로 검사),
   가짜 서버로 전체 흐름 테스트, `status` 가 앱 세션을 인식함, 앱 세션이 있으면 `up`·`down` 이 손대지 않음.
-- 실제 로그인이 필요: 기본 브라우저에서 SSO 가 `127.0.0.1:12312` 로 돌아오는지(앱의 외부 SSO 와 같은 주소),
-  root 복사본 openvpn 으로 터널이 실제로 붙는지, 연결 중 감시·끊김·토큰 폐기.
+- 테스트로만 확인됨: 저장된 대상으로 묻지 않고 연결(`vpn`), 정책 위반·시간·트래픽 한도로 자동 끊기.
 - 앱과 다른 점: TLS 인증서를 검증합니다(앱은 검증을 끔). 연결·끊김 알림은 macOS 알림으로 보냅니다.
   화면 잠금은 잠금 이벤트 대신 현재 잠김 상태와 OS 유휴 시간으로 봅니다(앱도 이벤트를 못 받았을 때는 같음).
 

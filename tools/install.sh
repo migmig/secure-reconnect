@@ -3,7 +3,7 @@
 # tools/install.sh — 'make install' 이 호출. sudo 가 필요한 단계만 sudo 로 한다.
 #   1) 앱 서명 확인(Team ID) → 앱의 vpn 폴더를 root 소유 복사본으로 (/usr/local/libexec/secure-access/bin)
 #   2) root 래퍼 /usr/local/sbin/secure-access-up + /etc/sudoers.d/secure-access (정해진 인자만 NOPASSWD)
-#   3) 클라이언트 /usr/local/bin/secure-access + 짧은 이름 (설치 중에 물음, 기본 vpn. 미리 정하기: ALIAS=sa, 없이: ALIAS=-)
+#   3) 클라이언트 /usr/local/bin/secure-access + 짧은 이름 vpn (다른 이름: ALIAS=sa, 없이: ALIAS=-)
 #
 set -euo pipefail
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,7 +15,7 @@ LIBROOT="$PREFIX/libexec/secure-access"
 LIBEXEC="$LIBROOT/bin"            # 경로에 'vpn/openvpn' 이 들어가지 않게 'bin' (naver-vpn 의 pkill 패턴과 안 겹침)
 SBIN="$PREFIX/sbin"; BIN="$PREFIX/bin"; SUDOERSD=/etc/sudoers.d
 REALUSER="$(id -un)"; HOMEDIR="$HOME"
-ALIAS_NAME="${ALIAS:-}"           # 비어 있으면 설치 중에 묻는다 (터미널이 아니면 vpn)
+ALIAS_NAME="${ALIAS:-}"           # 비어 있으면 vpn (전에 다른 이름으로 설치했으면 그 이름)
 FILES="openvpn dns-updown openssl.cnf MCProvider.dylib libMagicCrypto.dylib MagicCryptoV22.dll.lic libssl.3.dylib libcrypto.3.dylib liblz4.1.dylib liblzo2.2.dylib"
 
 say(){ printf '│  %s\n' "$*"; }
@@ -41,11 +41,11 @@ for d in "$PREFIX" "$SBIN" "$BIN" "$SUDOERSD"; do
     || die "$d 가 root 전용이 아닙니다 (Intel Homebrew 의 /usr/local 등) — 설치를 멈춥니다."
 done
 
-# 짧은 이름은 sudo 전에 정하고 확인한다 (그 뒤로는 묻는 것 없이 끝까지 간다)
-if [ -z "$ALIAS_NAME" ]; then
-  if [ -t 0 ]; then ALIAS_NAME="$(bash "$PROJ/tools/alias.sh" --ask)" || exit 1; else ALIAS_NAME=vpn; fi
-elif [ "$ALIAS_NAME" != "-" ]; then
-  bash "$PROJ/tools/alias.sh" --check "$ALIAS_NAME" || exit 1
+# 짧은 이름은 sudo 전에 확인한다. 기본 이름을 다른 프로그램이 쓰고 있으면 덮어쓰지 않고 멈춘다.
+[ -n "$ALIAS_NAME" ] || ALIAS_NAME="$(bash "$PROJ/tools/alias.sh" --default)"
+if [ "$ALIAS_NAME" != "-" ]; then
+  bash "$PROJ/tools/alias.sh" --check "$ALIAS_NAME" || die "다른 이름으로 설치: make install ALIAS=sa (짧은 이름 없이: ALIAS=-)"
+  say "   명령 이름: $ALIAS_NAME (바꾸려면 make install ALIAS=이름)"
 fi
 
 say "2) 관리자 권한 — 맥 로그인 암호를 물을 수 있습니다 (VPN 암호 아님)"
