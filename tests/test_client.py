@@ -11,11 +11,13 @@ import io
 import json
 import os
 import socket
+import ssl
 import stat
 import tempfile
 import threading
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -382,6 +384,47 @@ class FlowTest(unittest.TestCase):
         rc, out = self.up()
         self.assertEqual(rc, 1)
         self.assertEqual(self.launched, [])
+
+
+class TlsTest(unittest.TestCase):
+    def context(self, ca_count, capath=None, env=None, load_error=None):
+        ctx = mock.Mock()
+        ctx.cert_store_stats.return_value = {"x509_ca": ca_count}
+        ctx.load_verify_locations.side_effect = load_error
+        clean = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        clean.update(env or {})
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(sa.ssl, "create_default_context", return_value=ctx), \
+                mock.patch.object(sa.ssl, "get_default_verify_paths", return_value=mock.Mock(capath=capath)):
+            self.assertIs(sa.tls_context(), ctx)
+        return ctx.load_verify_locations
+
+    def test_system_ca_used_only_when_python_has_none(self):
+        self.context(0).assert_called_once_with(cafile=sa.SYSTEM_CA)
+        self.context(100).assert_not_called()
+        self.context(0, capath="/some/certs").assert_not_called()
+        self.context(0, env={"SSL_CERT_FILE": "/my/ca.pem"}).assert_not_called()
+        self.context(0, load_error=FileNotFoundError()).assert_called_once()
+
+    def test_verification_stays_on(self):
+        ctx = sa.Api("https://example.invalid").tls
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def login_error(self, reason):
+        api = sa.Api("https://example.invalid", retries=())
+        with mock.patch.object(sa.urllib.request, "urlopen", side_effect=urllib.error.URLError(reason)):
+            with self.assertRaises(sa.Fail) as cm:
+                sa.Session(api, "sso.invalid", ACCESS_KEY).login(lambda url: self.fail("브라우저를 열면 안 됨"))
+        return str(cm.exception)
+
+    def test_connection_errors_do_not_blame_access_key(self):
+        cert = self.login_error(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+        self.assertIn("서버 인증서를 검증하지 못했습니다", cert)
+        net = self.login_error(socket.gaierror(8, "nodename nor servname provided"))
+        self.assertIn("관리 서버에 연결할 수 없습니다", net)
+        for m in (cert, net):
+            self.assertNotIn("접속 키 확인 실패", m)
 
 
 class PolicyTest(unittest.TestCase):
