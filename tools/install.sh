@@ -3,7 +3,8 @@
 # tools/install.sh — 'make install' 이 호출. sudo 가 필요한 단계만 sudo 로 한다.
 #   1) 앱 서명 확인(Team ID) → 앱의 vpn 폴더를 root 소유 복사본으로 (/usr/local/libexec/secure-access/bin)
 #   2) root 래퍼 /usr/local/sbin/secure-access-up + /etc/sudoers.d/secure-access (정해진 인자만 NOPASSWD)
-#   3) 클라이언트 /usr/local/bin/secure-access + 짧은 이름 vpn (다른 이름: ALIAS=sa, 없이: ALIAS=-)
+#   3) 맞는 Python 이 없으면 설치 (tools/python.sh — sudo 없이, 1·2 사이에)
+#   4) 클라이언트 /usr/local/bin/secure-access + 짧은 이름 vpn (다른 이름: ALIAS=sa, 없이: ALIAS=-)
 #
 set -euo pipefail
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +49,11 @@ if [ "$ALIAS_NAME" != "-" ]; then
   say "   명령 이름: $ALIAS_NAME (바꾸려면 make install ALIAS=이름)"
 fi
 
+# 맞는 Python 준비도 sudo 전에 (사용자 권한으로 설치)
+PYLINE="$(bash "$PROJ/tools/python.sh" --shebang)" || die "Python 준비 실패 — 직접 지정: make install PYTHON=/경로/python3"
+[ "$PYLINE" = "/usr/bin/env python3" ] || [[ "$PYLINE" =~ ^/[A-Za-z0-9@_./+-]+$ ]] || die "지원하지 않는 Python 경로: $PYLINE"
+say "   ✅ Python          $($PYLINE --version 2>&1) ($PYLINE)"
+
 say "2) 관리자 권한 — 맥 로그인 암호를 물을 수 있습니다 (VPN 암호 아님)"
 sudo -v || die "sudo 인증 실패 (터미널에서 직접 'make install' 하세요)"
 
@@ -83,7 +89,9 @@ sudo visudo -cf "$GEN" >/dev/null || die "sudoers 문법 오류"
 sudo install -o root -g wheel -m 0440 "$GEN" "$SUDOERSD/secure-access"
 say "   ✅ sudoers         $SUDOERSD/secure-access (--up/--down/--cleanup 만)"
 
-sudo install -o root -g wheel -m 0755 "$PROJ/bin/secure-access" "$BIN/secure-access"
+GEN="$STAGE/secure-access"
+{ printf '#!%s\n' "$PYLINE"; tail -n +2 "$PROJ/bin/secure-access"; } > "$GEN"
+sudo install -o root -g wheel -m 0755 "$GEN" "$BIN/secure-access"
 say "   ✅ 클라이언트      $BIN/secure-access"
 if [ "$ALIAS_NAME" != "-" ]; then
   bash "$PROJ/tools/alias.sh" "$ALIAS_NAME" || say "⚠️  별칭 없이 설치했습니다"
