@@ -57,6 +57,19 @@ vpn             # 브라우저가 열리면 NCP 로그인(서브 계정이면 '�
 접속 대상이 여럿이면 첫 연결 때 한 번 고르고, **연결된 대상은 저장돼 다음부터 묻지 않습니다**. 바꾸려면 `vpn select`.
 저장된 대상이 서버 목록에서 사라지면 다시 묻습니다.
 
+### Python 버전
+
+Python 3.9 이상이 필요하고, `make setup`·`make install` 이 알아서 맞춥니다.
+
+1. 지금 쓰는 `python3` 가 맞으면 그대로 씁니다.
+2. 안 맞으면 이 맥에 있는 다른 Python(Homebrew, python.org, 명령줄 도구, pyenv, uv)을 찾아 씁니다.
+3. 없으면 Python 3.13 을 설치합니다. `uv` 가 있으면 uv 로, 없으면 Homebrew 로 설치하고, 둘 다 없으면
+   uv 를 `astral.sh` 에서 임시 폴더에 받아 설치합니다(Python 은 `~/.local/share/uv/python` 에 남음).
+
+2·3 이면 설치된 명령만 그 Python 경로로 고정하고, 기본 `python3` 와 셸 설정은 바꾸지 않습니다.
+그 Python 을 나중에 지웠다면 `make install` 을 다시 하세요. 직접 고르려면 `make install PYTHON=/경로/python3`.
+`make uninstall` 은 설치한 Python 을 지우지 않습니다.
+
 ### 명령 이름
 
 설치할 때 묻지 않고 `vpn` 으로 만듭니다(`/usr/local/bin/vpn` → `secure-access` 링크).
@@ -78,7 +91,7 @@ vpn             # 브라우저가 열리면 NCP 로그인(서브 계정이면 '�
 
 | 경로 | 내용 |
 |---|---|
-| `/usr/local/bin/secure-access` | 클라이언트 (Python 3, 표준 라이브러리만) |
+| `/usr/local/bin/secure-access` | 클라이언트 (Python 3.9 이상, 표준 라이브러리만) |
 | `/usr/local/bin/vpn` | `secure-access` 링크 (기본 명령 이름) |
 | `/usr/local/libexec/secure-access/bin/` | 앱의 `vpn/` 폴더(openvpn·dns-updown·암호 모듈) **root 소유 복사본** |
 | `/usr/local/sbin/secure-access-up` | root 래퍼 |
