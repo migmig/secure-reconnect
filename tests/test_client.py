@@ -145,7 +145,8 @@ def make_server(fake):
                 return self._send(200, {})
             if p == "/ctrapi/api/v1/access_sources":
                 return self._send(200, {"sources": fake.sources})
-            if p == "/ctrapi/api/v1/access_sources/account/acc-123/policy":
+            if p in ("/ctrapi/api/v1/access_sources/account/acc-123/policy",
+                     "/ctrapi/api/v1/access_sources/group/grp-7/policy"):
                 return self._send(200, fake.policy)
             if p == "/ctrapi/api/v1/server/time":
                 return self._send(200, {"serverTime": "2026-12-23T10:00:00.123456789+09:00"})
@@ -317,6 +318,33 @@ class FlowTest(unittest.TestCase):
         rc, out = self.up(args=["--select"], typed=["2"])
         self.assertEqual(rc, 0, out)
         self.assertEqual(sa.load_config()["TARGET"], "account:acc-123")
+
+    def test_switch_from_account_to_group(self):
+        self.fake.sources = [{"target_type": "account", "target_id": "acc-123", "name": "내계정"},
+                             {"target_type": "group", "target_id": "grp-7", "name": "개발그룹"}]
+        sa.update_config({"TARGET": "account:acc-123", "TARGET_NAME": "내계정"})
+        rc, out = self.up()                            # 저장된 대상이면 바꾸는 법을 알려 준다
+        self.assertEqual(rc, 0, out)
+        self.assertIn("내계정 (개인)", out)
+        self.assertIn("select", out)
+        rc, out = self.up(args=["--select"], typed=["2"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1) [개인] 내계정", out)
+        self.assertIn("2) [그룹] 개발그룹", out)
+        self.assertIn("setenv UV_ZT_TARGET_TYPE group\nsetenv UV_ZT_TARGET_ID grp-7", self.launched[1]["profile"])
+        self.assertEqual(sa.load_config()["TARGET"], "group:grp-7")
+        self.assertEqual(sa.saved_label(sa.load_config()), "개발그룹 (그룹)")
+        rc, out = self.up()                            # 다음부터 묻지 않고 그룹으로
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.watch[2]["source"]["target_id"], "grp-7")
+
+    def test_select_with_single_target_says_so(self):
+        rc, out = self.up(args=["--select"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("하나뿐", out)
+
+    def test_saved_label_with_plain_name(self):
+        self.assertEqual(sa.saved_label({"TARGET": "개발망"}), "개발망")
 
     def test_vanished_saved_target_asks_again(self):
         self.two_sources()
