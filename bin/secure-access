@@ -19,8 +19,11 @@ import base64
 import datetime as dt
 import hashlib
 import http.server
+import ipaddress
 import json
 import os
+import platform
+import plistlib
 import re
 import secrets
 import socket
@@ -1428,6 +1431,136 @@ def cmd_check(_args, probe=None):
     return 0
 
 
+# ───────────────────────── 명령: report (문제 신고용) ─────────────────────────
+HIDDEN = "<가림>"
+# openvpn 로그는 서버가 내려준 경로·DNS·대상 정보까지 담으므로 문제를 알 수 있는 줄만 고른다. 고른 줄도 가린다.
+OVPN_KEEP = re.compile(r"error|fail|cannot|could not|unable|denied|refused|reset|timeout|timed out|warning|fatal|exiting|"
+                       r"restart|SIG[A-Z]+\d?|Initialization Sequence Completed|Peer Connection Initiated|OpenVPN \d", re.I)
+OVPN_DROP = re.compile(r"PUSH|peer info|setenv|\bUV_|\bIV_|^\S+ \S+ (?:us=\d+ )?\s+\w+ = ", re.I)
+KEEP_SUFFIX = {"log", "py", "app", "json", "ovpn", "dylib", "sh", "server", "error", "request", "client"}  # 파일·모듈 이름
+
+
+def known_private():
+    """이 맥에서 알 수 있는 식별 정보: 접속 키, 접속 대상, 아이디, 맥 사용자·기기 이름. 긴 것부터."""
+    cfg, vals = load_config() or {}, []
+    vals += [cfg.get("ACCESS_KEY"), cfg.get("TARGET"), cfg.get("TARGET_NAME"), app_prefs().get("accessKey")]
+    vals += (cfg.get("TARGET") or "").split(":")[1:]
+    try:
+        with open(SESSION, encoding="utf-8") as f:
+            vals.append(json.load(f).get("target"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        with open(AUTH, encoding="utf-8") as f:
+            vals += f.readline().strip().split(":", 1)
+    except OSError:
+        pass
+    host = socket.gethostname()
+    vals += [os.path.basename(HOME), host, host.split(".")[0]]
+    return sorted({str(v) for v in vals if v and len(str(v)) >= 2 and v != "root"}, key=len, reverse=True)
+
+
+def redact(text, private=()):
+    """공유해도 되게 가린다: 알려진 값, 이메일, 주소(IP·MAC·도메인·URL), 인증서 이름, 토큰처럼 긴 문자열."""
+    def ip(m):
+        try:
+            ipaddress.ip_address(m.group(0).rstrip(".:") if "::" not in m.group(0) else m.group(0).rstrip("."))
+            return "<IP>"
+        except ValueError:
+            return m.group(0)
+
+    def host(m):
+        last = m.group(0).rsplit(".", 1)[1]
+        return m.group(0) if last in KEEP_SUFFIX or last.endswith(("Error", "Exception")) else "<주소>"
+
+    def token(m):
+        return HIDDEN if re.search(r"\d", m.group(0)) else m.group(0)
+    text = text.replace(HOME, "~")
+    # 감시 기록의 대상·사용자와 연결된 USB 이름은 지금 설정에 없는 값일 수 있어 자리로 가린다
+    text = re.sub(r"\(대상 .*, 사용자 .*\)", "(대상 %s, 사용자 %s)" % (HIDDEN, HIDDEN), text)
+    text = re.sub(r"(USB 디스크 혹은 NIC가 연결 되어있습니다\.) .+?(?= / |$)", r"\1 " + HIDDEN, text)
+    for v in private:
+        text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(v), HIDDEN, text, flags=re.I)
+    text = re.sub(r"/Users/[^/\s]+", "/Users/" + HIDDEN, text)
+    text = re.sub(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>]+", "<URL>", text, flags=re.I | re.A)
+    text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<이메일>", text)
+    text = re.sub(r"\b(CN|OU|O|L|ST|emailAddress)=[^,/\n]+", r"\1=" + HIDDEN, text, flags=re.A)
+    text = re.sub(r"\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5,}\b", "<MAC>", text, flags=re.I | re.A)
+    text = re.sub(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d])", "<IP>", text, flags=re.A)
+    text = re.sub(r"(?<![0-9A-Za-z:])[0-9a-f]*:[0-9a-f]*:[0-9a-f:.]*", ip, text, flags=re.I | re.A)
+    text = re.sub(r"\b(?:[a-z0-9_-]+\.)+[a-z][a-z0-9-]*[a-z0-9](?![a-z0-9_-]|\.[a-z0-9])", host, text, flags=re.I | re.A)
+    text = re.sub(r"\b[0-9a-f]{16,}\b", HIDDEN, text, flags=re.I | re.A)
+    return re.sub(r"[A-Za-z0-9_+=-]{24,}", token, text)
+
+
+def tail_lines(path, n, keep=None):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 400000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except FileNotFoundError:
+        return ["(없음)"]
+    except OSError as e:
+        return ["(읽을 수 없음: %s)" % e.strerror]
+    return [l for l in lines if l.strip() and (keep is None or keep(l))][-n:] or ["(해당 줄 없음)"]
+
+
+def cmd_report(_args, probe=None):
+    """문제 신고에 붙일 진단 정보. 읽기만 하고 어디에도 보내지 않는다."""
+    p = probe or MacProbe()
+    out = []
+
+    def add(label, fn):
+        try:
+            v = fn()
+        except Exception as e:      # 진단은 한 항목이 실패해도 나머지를 보여 준다
+            v = "확인 실패 (%s)" % type(e).__name__
+        out.append("%s: %s" % (label, {True: "예", False: "아니오"}.get(v, v) if isinstance(v, bool) else v))
+
+    def app_version():
+        with open(APP + "/Contents/Info.plist", "rb") as f:
+            return plistlib.load(f).get("CFBundleShortVersionString")
+
+    def copied_version():
+        with open(os.path.dirname(LIBEXEC) + "/VERSION", encoding="utf-8") as f:
+            return f.read().strip().split("=", 1)[-1]
+    cfg = load_config()
+    c = cfg or {}
+    out.append("[버전]")
+    out.append("secure-access: %s (앱 %s 기준)" % (VERSION, APP_VERSION))
+    add("설치된 앱", app_version)
+    add("설치할 때의 앱", copied_version)
+    add("macOS", lambda: "%s %s" % (platform.mac_ver()[0] or "?", platform.machine()))
+    add("Python", platform.python_version)
+    out.append("\n[설치]")
+    add("root 래퍼", lambda: os.path.exists(WRAPPER))
+    add("sudoers", lambda: os.path.exists("/etc/sudoers.d/secure-access"))
+    add("openvpn 복사본이 앱과 같음", lambda: sha256_file(LIBEXEC + "/openvpn") == sha256_file(APP_VPN + "/openvpn"))
+    out.append("\n[설정]")
+    add("설정 파일", lambda: cfg is not None)
+    add("지역", lambda: c.get("REGION", "capital") if c.get("REGION", "capital") in REGIONS else "알 수 없는 값")
+    add("접속 키 형식이 맞음", lambda: bool(ACCESS_KEY_RE.match(c.get("ACCESS_KEY", ""))))
+    add("저장된 접속 대상", lambda: bool(c.get("TARGET")))
+    out.append("\n[연결]")
+    add("실행 중인 openvpn", lambda: ", ".join(k for _, k, _ in ps_openvpn()) or "없음")
+    add("터미널 세션 상태", lambda: ((mgmt_state() or ["응답 없음"])[0]) if cli_pid() else "없음")
+    add("감시 프로세스", lambda: bool(watcher_pid()))
+    out.append("\n[기기]")
+    add("방화벽", lambda: any(f["enabled"] for f in p.firewall()))
+    add("화면보호기", lambda: bool(p.screensaver_on()))
+    add("USB 디스크·NIC 수", lambda: len(p.usb()))
+    add("활성 NIC 수", lambda: sum(n["status"] in ("Up", "active") for n in p.nics()))
+    out.append("\n[감시 기록 — 최근 30줄]")
+    out += tail_lines(WATCH_LOG, 30)
+    out.append("\n[openvpn 로그 — 문제와 관련된 최근 40줄]")
+    out += tail_lines(OVPN_LOG, 40, lambda l: OVPN_KEEP.search(l) and not OVPN_DROP.search(l))
+    private = known_private()
+    print("\n".join(redact(l, private) for l in "\n".join(out).split("\n")))
+    print("\n접속 키·아이디·주소 등은 가렸습니다. 보내기 전에 한 번 훑어보세요. 복사: %s report | pbcopy" % PROG, file=sys.stderr)
+    return 0
+
+
 def cmd_select(args):
     """저장된 대상을 무시하고 다시 골라 연결한다."""
     return cmd_up(["--select"] + list(args))
@@ -1471,6 +1604,7 @@ USAGE = """사용법:
   {0} down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
   {0} status     설치·설정·연결 상태 (앱 세션도 표시)
   {0} check      이 맥의 기기 정책 항목 점검 (로그인 없음)
+  {0} report     문제 신고용 진단 정보 (접속 키·아이디·주소는 가림)
   {0} setup      설정 (지역·접속 키)
   {0} help       도움말""".format(PROG)
 
@@ -1480,7 +1614,7 @@ def main(argv):
     rest = argv[1:]
     table = {"up": cmd_up, "connect": cmd_up, "down": cmd_down, "stop": cmd_down, "disconnect": cmd_down,
              "status": cmd_status, "st": cmd_status, "check": cmd_check, "setup": cmd_setup,
-             "select": cmd_select, "_watch": cmd_watch}
+             "select": cmd_select, "report": cmd_report, "_watch": cmd_watch}
     if cmd in ("help", "-h", "--help"):
         print(USAGE)
         return 0

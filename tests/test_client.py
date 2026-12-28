@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import ssl
 import stat
@@ -488,6 +489,66 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(sa.LIBEXEC + "/openvpn", "/usr/local/libexec/secure-access/bin/openvpn")
         # naver-vpn 의 'pkill -f vpn/openvpn' 패턴과 겹치지 않는 경로
         self.assertNotIn("vpn/openvpn", sa.LIBEXEC + "/openvpn")
+
+
+class ReportTest(unittest.TestCase):
+    """report — 문제 신고에 붙일 출력에 식별 정보가 남지 않고, 원인을 알 줄은 남는지."""
+    WATCH = """[2026-12-23 10:00:00] 감시 시작 (대상 옛 대상, (본사), 사용자 gc******)
+[2026-12-23 10:01:00] 정책 조회 실패(이전 정책 유지): <urlopen error [Errno 61] https://kr.gov.ncloudsa.com/x?t=1>
+[2026-12-23 10:02:00] 연결 종료: 정책 위반: USB 디스크 혹은 NIC가 연결 되어있습니다. 길동의 iPhone / 활성 방화벽이 없습니다.
+  File "/Users/gildong/x/bin/secure-access", line 9, in f
+ssl.SSLError: bad cert for db.corp.example에서 실패
+"""
+    OVPN = """2026-12-23 10:00:00 us=1 OpenVPN 2.7.5 aarch64-apple-darwin
+2026-12-23 10:00:00 us=1   remote_error = 'secret.example.com'
+2026-12-23 10:00:01 us=1 TCP: connect to [AF_INET]203.0.113.7:443 failed: Connection refused
+2026-12-23 10:00:01 us=1 write UDPv6: Can't assign: error fe80::1c2d:3eff:fe4f:5a6b 2001:db8:0:1:2:3:4:5
+2026-12-23 10:00:01 us=1 WARNING: hwaddr a1:b2:c3:d4:e5:f6 user kim@corp.example.com
+2026-12-23 10:00:02 us=1 VERIFY ERROR: depth=0, error=expired: C=KR, O=Some Corp, CN=vpn gw 1
+2026-12-23 10:00:03 us=1 PUSH: Received control message: 'PUSH_REPLY,route 10.9.8.0 timeout'
+2026-12-23 10:00:04 us=1 AUTH_FAILED,test-key-01:gcuser01 0123456789abcdef0123456789abcdef
+2026-12-23 10:00:05 us=1 Data Channel: cipher 'AES-256-GCM'
+"""
+
+    def setUp(self):
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+        sa.write_private(sa.CONF, 'REGION="capital"\nACCESS_KEY="%s"\nTARGET="vpc:tgt-77"\nTARGET_NAME="운영망"\n' % ACCESS_KEY)
+        sa.write_private(sa.AUTH, sa.auth_text(ACCESS_KEY, USER_ID, TOKEN))
+        for path, text in ((sa.WATCH_LOG, self.WATCH + "운영망에 연결, tgt-77\n"), (sa.OVPN_LOG, self.OVPN)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+    def tearDown(self):
+        sa.remove_conn_files()
+        os.remove(sa.OVPN_LOG)
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+
+    def report(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(sa.cmd_report([], probe=Probe()), 0)
+        return out.getvalue()
+
+    def test_hides_identifying_values(self):
+        out = self.report()
+        for secret in (ACCESS_KEY, USER_ID, "운영망", "tgt-77", "옛 대상", "본사", "gc***", "길동", "gildong", "ncloudsa",
+                       "corp", "Corp", "vpn gw", "example", "203.0.113.7", "fe80", "2001:db8", "a1:b2", "10.9.8", "0123456789abcdef",
+                       hashlib.sha256(TOKEN.encode()).hexdigest()):
+            self.assertNotIn(secret, out)
+
+    def test_keeps_what_explains_the_problem(self):
+        out = self.report()
+        for useful in ("secure-access: " + sa.VERSION, "2026-12-23 10:00:01", "10:02:00", "Connection refused", "VERIFY ERROR", "error=expired",
+                       "AUTH_FAILED", "ssl.SSLError", "활성 방화벽이 없습니다.", "OpenVPN 2.7.5", "지역: capital", "bin/secure-access"):
+            self.assertIn(useful, out)
+        self.assertNotIn("Data Channel", out)
+
+    def test_works_without_config_or_logs(self):
+        self.tearDown()
+        try:
+            self.assertIn("설정 파일: 아니오", self.report())
+        finally:
+            self.setUp()
 
 
 if __name__ == "__main__":
