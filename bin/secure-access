@@ -39,7 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.0"                # 올리면 같은 번호로 릴리스(v0.2.0)를 낸다 — README '릴리스'
+VERSION = "0.3.0"                # 올리면 같은 번호로 릴리스(v0.3.0)를 낸다 — README '릴리스'
 APP_VERSION = "1.2.7"            # 분석한 앱 버전 — 앱이 바뀌면 동작을 다시 확인할 것
 
 PROG = os.path.basename(sys.argv[0]) or "secure-access"   # 안내문에 쓰는 이름: 실행한 이름 그대로 (vpn)
@@ -232,6 +232,17 @@ class ApiError(Exception):
         return self.data.get("err_code") if isinstance(self.data, dict) else None
 
 
+def tls13_missing():
+    """관리 서버는 TLS 1.3 만 받는다. macOS 기본 python3(LibreSSL 2.8)처럼 지원하지 않는 Python 인가."""
+    return not ssl.HAS_TLSv1_3
+
+
+def tls13_help():
+    return ("관리 서버는 TLS 1.3 만 받습니다 (지금 Python %s · %s). "
+            "받아 둔 폴더에서 'make install' 을 다시 하면 맞는 Python 을 찾거나 설치합니다."
+            % (platform.python_version(), ssl.OPENSSL_VERSION))
+
+
 def tls_context():
     """인증서를 검증하는 TLS 설정. python.org 판 Python 은 'Install Certificates.command' 를 돌리기 전에는
     신뢰 CA 가 하나도 없어 모든 서버를 거부하므로, 그때만 macOS 의 CA 묶음을 쓴다.
@@ -402,6 +413,8 @@ class Session:
             if e.bad_cert:
                 raise Fail("서버 인증서를 검증하지 못했습니다 (접속 키 문제가 아님). "
                            "Python 의 CA 설정이나 네트워크의 TLS 검사 장비를 확인하세요: %s" % e)
+            if "ALERT_PROTOCOL_VERSION" in str(e).upper().replace(" ", "_"):
+                raise Fail("서버가 TLS 버전을 거부했습니다 (접속 키 문제가 아님). %s" % tls13_help())
             if e.unreachable:
                 raise Fail("관리 서버에 연결할 수 없습니다 (접속 키 문제가 아님): %s" % (e.err_msg or e))
             raise Fail("접속 키 확인 실패: %s" % (e.err_msg or e))
@@ -1028,10 +1041,11 @@ def cmd_watch(_args):
     src, policy, started = s["source"], s["policy"], s["started"]
     limit_min = s.get("limit_min")
     ctx = AccessContext(MacProbe(), api)
-    state = {"watch_pid": os.getpid(), "target": src.get("name") or "%s:%s" % (src["target_type"], src["target_id"]),
+    state = {"watch_pid": os.getpid(), "target": src.get("name") or source_key(src),   # report 가 이 값으로 가리므로 이름만
+             "target_kind": kind_label(src.get("target_type")),
              "user": mask(sess.user_id), "started": started, "last_check": None, "last_result": "시작"}
     save_session(state)
-    wlog("감시 시작 (대상 %s, 사용자 %s)" % (state["target"], state["user"]))
+    wlog("감시 시작 (대상 %s, 사용자 %s)" % (source_label(src), state["user"]))
     reason, gone, next_policy, warned = None, 0, time.time() + POLICY_INTERVAL, False
     while True:
         time.sleep(TICK)
@@ -1276,6 +1290,23 @@ def source_key(s):
     return "%s:%s" % (s.get("target_type"), s.get("target_id"))
 
 
+def kind_label(target_type):
+    """대상 종류를 앱 화면과 같은 말로. 모르는 종류는 서버 값 그대로 보여 준다."""
+    return {"account": "개인", "group": "그룹"}.get(target_type, str(target_type or "?"))
+
+
+def source_label(s):
+    return "%s (%s)" % (s.get("name") or s.get("target_id"), kind_label(s.get("target_type")))
+
+
+def saved_label(cfg):
+    """설정에 저장된 대상. TARGET 에 이름만 적어 둔 경우엔 종류를 모르므로 그대로 보여 준다."""
+    target = cfg.get("TARGET", "")
+    name = cfg.get("TARGET_NAME") or target
+    kind = target.partition(":")[0]
+    return "%s (%s)" % (name, kind_label(kind)) if kind in ("account", "group") and ":" in target else name
+
+
 def pick_source(sources, want="", saved=""):
     """want: 명령줄에서 지정한 대상(없으면 실패). saved: 지난번 대상(목록에서 사라졌으면 다시 고른다)."""
     if not sources:
@@ -1293,7 +1324,7 @@ def pick_source(sources, want="", saved=""):
         return sources[0]
     line("📋 접속 대상을 고르세요 %s" % dim("(연결되면 저장해 다음부터 묻지 않습니다)"))
     for i, s in enumerate(sources, 1):
-        line("   %d) %s %s" % (i, s.get("name") or s.get("target_id"), dim("(%s)" % s.get("target_type"))))
+        line("   %d) [%s] %s" % (i, kind_label(s.get("target_type")), s.get("name") or s.get("target_id")))
     if not sys.stdin.isatty():
         raise Fail("대상이 여러 개입니다 — '%s up 대상이름' 으로 지정하세요." % PROG)
     for _ in range(3):                    # 번호를 잘못 눌러도 로그인을 다시 하지 않게
@@ -1395,14 +1426,19 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
     try:
         line("✅ 로그인 · 사용자 %s" % mask(sess.user_id))
         try:
-            src = pick_source(sess.sources(), args[0] if args else "", "" if select else cfg.get("TARGET", ""))
+            sources = sess.sources()
+            src = pick_source(sources, args[0] if args else "", "" if select else cfg.get("TARGET", ""))
         except ApiError as e:
             raise Fail("접속 대상 조회 실패: %s" % (e.err_msg or e))
         extra = peer_info_lines(src)
         if extra is None:
             raise Fail("접속 대상 id 를 peer-info 로 보낼 수 없습니다.")
-        name = src.get("name") or src.get("target_id")
-        line("🎯 대상 %s" % name)
+        hint = ""
+        if len(sources) == 1:
+            hint = "(이 계정에 허용된 대상은 이것 하나뿐)"
+        elif not select and not args and cfg.get("TARGET"):
+            hint = "(바꾸기: %s down 뒤 %s select)" % (PROG, PROG)
+        line("🎯 대상 %s %s" % (source_label(src), dim(hint)))
         try:
             policy = sess.policy(src)
         except ApiError as e:
@@ -1519,7 +1555,9 @@ def cmd_status(_args):
         rg = cfg.get("REGION", "capital")
         row("ok" if ACCESS_KEY_RE.match(cfg.get("ACCESS_KEY", "")) else "no", "config",
             "지역 %s · 접속 키 %s%s" % (REGIONS.get(rg, ("", "", "", rg))[3], mask(cfg.get("ACCESS_KEY", "")),
-                                    (" · 대상 " + (cfg.get("TARGET_NAME") or cfg["TARGET"])) if cfg.get("TARGET") else ""))
+                                    (" · 대상 " + saved_label(cfg)) if cfg.get("TARGET") else ""))
+        if cfg.get("TARGET"):
+            line(dim("                대상 바꾸기(개인/그룹): %s select — 연결 중이면 먼저 %s down" % (PROG, PROG)))
     line()
     line("%s🌐 연결%s" % (C["b"] + C["c"], C["r"]))
     procs = ps_openvpn()
@@ -1538,7 +1576,7 @@ def cmd_status(_args):
         wp = watcher_pid()
         if wp:
             s = json.load(open(SESSION))
-            row("ok", "watch", "pid %d · 대상 %s · 마지막 검사 %s %s" % (wp, s.get("target"), s.get("last_check") or "-",
+            row("ok", "watch", "pid %d · 대상 %s · 마지막 검사 %s %s" % (wp, "%s (%s)" % (s.get("target"), s["target_kind"]) if s.get("target_kind") else s.get("target"), s.get("last_check") or "-",
                                                                    dim(s.get("last_result") or "")))
         else:
             row("no", "watch", "감시 프로세스 없음 — 정책 재검사가 안 됩니다. '%s down' 뒤 다시 연결하세요." % PROG)
@@ -1761,7 +1799,7 @@ USAGE = """사용법:
   {0}            연결 (브라우저 SSO 로그인 → 기기 정책 검사 → VPN)
   {0} up [대상]  연결 (대상 이름 또는 type:id 지정)
   {0} up --limit 분   그 시간이 지나면 자동으로 끊음
-  {0} select     접속 대상을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
+  {0} select     접속 대상(개인/그룹)을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
   {0} down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
   {0} status     설치·설정·연결 상태 (앱 세션도 표시)
   {0} check      이 맥의 기기 정책 항목 점검 (로그인 없음)
@@ -1787,6 +1825,8 @@ def main(argv):
         print(USAGE, file=sys.stderr)
         return 1
     try:
+        if table[cmd] in (cmd_up, cmd_select, cmd_setup) and tls13_missing():
+            raise Fail("이 Python 은 TLS 1.3 을 지원하지 않아 접속할 수 없습니다. %s" % tls13_help())
         return table[cmd](rest) or 0
     except Fail as e:
         errm(str(e))
