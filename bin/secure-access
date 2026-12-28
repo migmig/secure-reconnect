@@ -26,6 +26,7 @@ import platform
 import plistlib
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import ssl
@@ -56,6 +57,8 @@ PROFILE = PROF_DIR + "/profile.ovpn"
 AUTH = PROF_DIR + "/auth"
 SESSION = CONF_DIR + "/session.json"
 WATCH_LOG = CONF_DIR + "/watch.log"
+RECONNECT_PID = CONF_DIR + "/reconnect.pid"   # 끊긴 뒤 다시 연결하려고 기다리는 프로세스
+DOWN_MARK = CONF_DIR + "/down"                # `down` 을 한 시각 — 일부러 끊은 것을 구분한다
 LIBEXEC = "/usr/local/libexec/secure-access/bin"
 WRAPPER = os.environ.get("SA_WRAPPER", "/usr/local/sbin/secure-access-up")
 RUN_DIR = os.environ.get("SA_RUN_DIR", "/var/run/secure-access")
@@ -67,6 +70,8 @@ REDIRECT_PORT = int(os.environ.get("SA_REDIRECT_PORT", "12312"))
 REDIRECT_URI = "http://127.0.0.1:%d" % REDIRECT_PORT   # SSO 에 등록된 값 그대로 (앱과 같음)
 SSO_TIMEOUT = 300
 POLICY_INTERVAL = 60             # 앱과 같은 정책 재검사 주기(초)
+RECONNECT_MIN = 300              # 이보다 빨리(초) 끊긴 연결은 다시 연결하지 않는다 — 되풀이 방지
+RECONNECT_WAIT = 1800            # 사용자가 자리에 오고 네트워크가 살아나기를 기다리는 시간(초)
 TICK = 5                         # 세션 시간·트래픽·프로세스 확인 주기(초) — 앱의 트래픽 검사 주기와 같음
 
 REGIONS = {  # 앱의 지역 목록(베타 제외)
@@ -1021,6 +1026,7 @@ def cmd_watch(_args):
     sess = Session(api, sso, s["access_key"])
     sess.tid, sess.cid, sess.token, sess.user_id = s["tid"], s["cid"], s["token"], s["user_id"]
     src, policy, started = s["source"], s["policy"], s["started"]
+    limit_min = s.get("limit_min")
     ctx = AccessContext(MacProbe(), api)
     state = {"watch_pid": os.getpid(), "target": src.get("name") or "%s:%s" % (src["target_type"], src["target_id"]),
              "user": mask(sess.user_id), "started": started, "last_check": None, "last_result": "시작"}
@@ -1036,6 +1042,10 @@ def cmd_watch(_args):
                 break
             continue
         gone = 0
+        if limit_min and time.time() - started > limit_min * 60:
+            reason = "지정한 %d분이 지남" % limit_min
+            stop_cli(interactive=False)
+            continue
         stt = (policy.get("global_policy") or {}).get("session_traffic") or {}
         if stt.get("max_session_enable"):
             limit = stt.get("max_session_time", 0) * 60
@@ -1096,9 +1106,11 @@ def cmd_watch(_args):
             continue
         state["last_result"] = "정상"
         save_session(state)
-    wlog("연결 종료: %s" % reason)
-    if reason and reason != "openvpn 종료":
-        notify("연결이 끊겼습니다: %s" % reason)
+    on_purpose = reason == "openvpn 종료" and ended_on_purpose(started)
+    again = not on_purpose and should_reconnect(reason, started, cfg)
+    wlog("연결 종료: %s%s" % (reason, " (직접 끊음)" if on_purpose else ""))
+    if not on_purpose:
+        notify("연결이 끊겼습니다: %s%s" % (reason, " — 곧 로그인 화면을 엽니다." if again else ""))
     ok = sess.revoke()
     wlog("토큰 폐기 %s" % ("완료" if ok else "실패(서버 오류) — 만료되면 무효"))
     remove_conn_files()
@@ -1107,17 +1119,24 @@ def cmd_watch(_args):
         os.remove(SESSION)
     except FileNotFoundError:
         pass
+    if again:
+        start_background("_reconnect", policy)
     return 0
 
 
-def start_watcher(payload):
+def start_background(cmd, payload):
     os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
-    log = open(WATCH_LOG, "a")
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch"], stdin=subprocess.PIPE,
-                         stdout=log, stderr=log, start_new_session=True, close_fds=True)
+    with open(WATCH_LOG, "a") as log:
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), cmd], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL if cmd == "_reconnect" else log, stderr=log,
+                             start_new_session=True, close_fds=True)
     p.stdin.write(json.dumps(payload).encode())
     p.stdin.close()
     return p.pid
+
+
+def start_watcher(payload):
+    return start_background("_watch", payload)
 
 
 def watcher_pid():
@@ -1127,6 +1146,129 @@ def watcher_pid():
         return pid
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+# ───────────────────────── 끊긴 뒤 다시 연결 ─────────────────────────
+# 토큰은 연결이 끝나면 폐기하므로 로그인 없이 몰래 다시 붙지 않는다. 로그인 화면을 대신 열어 줄 뿐이고,
+# 로그인·기기 정책 검사는 `up` 을 그대로 거친다. 정책 위반·시간·트래픽 한도로 끊긴 것은 다시 연결하지 않는다.
+LOST = ("openvpn 종료", "관리 서버에 연결할 수 없음", "인증 만료")
+
+
+def ended_on_purpose(started):
+    """`down`·래퍼·시스템 종료처럼 누가 끊은 것인지. openvpn 은 밖에서 받은 신호를 [hard,…] 로 남긴다."""
+    try:
+        if os.path.getmtime(DOWN_MARK) >= started:
+            return True
+    except OSError:
+        pass
+    ends = [m.group(1) for l in tail_lines(OVPN_LOG, 50) for m in [re.search(r"SIG(?:TERM|INT)\[(\w+),", l)] if m]
+    return bool(ends) and ends[-1] == "hard"
+
+
+def should_reconnect(reason, started, cfg):
+    return (reason in LOST and cfg.get("RECONNECT", "on").lower() != "off"
+            and time.time() - started >= RECONNECT_MIN)
+
+
+def server_reachable(base):
+    u = urllib.parse.urlparse(base)
+    try:
+        socket.create_connection((u.hostname, u.port or (80 if u.scheme == "http" else 443)), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def wait_until_ready(base, probe):
+    """사용자가 맥 앞에 있고 관리 서버에 닿을 때까지 기다린다. 자리를 비운 사이 로그인하면 화면 잠금·자리비움
+    위반으로 보고돼 계정이 잠길 수 있다. 결과: 'ready' | 'connected'(그사이 연결됨) | 'timeout'."""
+    deadline = time.time() + RECONNECT_WAIT
+    while time.time() < deadline:
+        if any(k in ("cli", "app") for _, k, _ in ps_openvpn()):
+            return "connected"
+        try:
+            here = not probe.screen_locked() and probe.idle_seconds() < 60
+        except Exception:                 # 확인할 수 없으면 자리에 없는 것으로 본다
+            here = False
+        if here and server_reachable(base):
+            return "ready"
+        time.sleep(TICK)
+    return "timeout"
+
+
+def local_violations(policy, probe):
+    """직전 정책 중 이 맥에서 바로 볼 수 있는 항목만 미리 검사한다(서버에 보내지 않음)."""
+    pol = policy.get("policies") or {}
+    ds = pol.get("device_security")
+    if ds is not None:                        # IP 는 서버에 물어야 해서 뺀다
+        ds = dict(ds, disconnect_on={"public_ip_change": False, "private_ip_change": False})
+    local = {"policies": {"device_security": ds, "app_control": pol.get("app_control"), "time_region": None},
+             "mac_address": policy.get("mac_address") or [], "global_policy": policy.get("global_policy") or {}}
+    return violations(AccessContext(probe, None).check_all(local, False, None))
+
+
+def cmd_reconnect(_args, probe=None, up=None):
+    """감시 프로세스가 띄운다. 준비되면 로그인 화면을 열어 `up` 과 똑같이 연결한다."""
+    policy = json.loads(sys.stdin.read())
+    probe = probe or MacProbe()
+
+    def stop(*_):
+        raise KeyboardInterrupt               # up 이 토큰 폐기·파일 정리를 하고 끝나게
+    signal.signal(signal.SIGTERM, stop)
+    write_private(RECONNECT_PID, str(os.getpid()))
+    try:
+        wlog("다시 연결: 대기")
+        state = wait_until_ready(region_info(load_config() or {})[1], probe)
+        if state == "connected":
+            wlog("다시 연결: 이미 연결돼 있어 그만둠")
+            return 0
+        if state == "timeout":
+            raise Fail("기다리는 시간이 지났습니다.")
+        v = local_violations(policy, probe)
+        if v:
+            raise Fail("먼저 고칠 항목이 있습니다 — %s" % " / ".join(v))
+        wlog("다시 연결: 로그인 화면을 엶")
+        notify("브라우저에서 로그인하면 다시 연결됩니다.")
+        (up or cmd_up)([])
+        wlog("다시 연결: 완료")
+        notify("다시 연결됐습니다.")
+        return 0
+    except Fail as e:
+        wlog("다시 연결: 실패 — %s" % e)
+        notify("다시 연결하지 못했습니다: %s 터미널에서 %s 로 연결하세요." % (e, PROG))
+        return 1
+    except KeyboardInterrupt:
+        wlog("다시 연결: 취소")
+        if cli_pid():
+            stop_cli(interactive=False)
+        return 0
+    finally:
+        try:
+            os.remove(RECONNECT_PID)
+        except FileNotFoundError:
+            pass
+
+
+def reconnect_pid():
+    """기다리는 프로세스의 pid (자기 자신과, 번호만 같은 다른 프로세스는 제외)."""
+    try:
+        pid = int(open(RECONNECT_PID).read())
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    except (OSError, ValueError):
+        return None
+    return pid if pid != os.getpid() and cmd.rstrip().endswith(" _reconnect") else None
+
+
+def cancel_reconnect(wait=15):
+    pid = reconnect_pid()
+    if not pid:
+        return False
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(wait * 10):                # 로그인 포트를 놓을 때까지
+        if not reconnect_pid():
+            break
+        time.sleep(0.1)
+    return True
 
 
 # ───────────────────────── 명령: up ─────────────────────────
@@ -1227,6 +1369,14 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
     args = list(args)
     select = any(a in ("-s", "--select") for a in args)
     args = [a for a in args if a not in ("-s", "--select")]
+    limit_min = None
+    if "--limit" in args:
+        i = args.index("--limit")
+        val = args[i + 1] if i + 1 < len(args) else ""
+        if not (val.isascii() and val.isdigit() and 1 <= int(val) <= 1440):
+            raise Fail("--limit 뒤에 1~1440 사이의 분을 적으세요 (예: %s up --limit 2)." % PROG)
+        limit_min = int(val)
+        del args[i:i + 2]
     cfg = load_config()
     if cfg is None:
         raise Fail("설정이 없습니다: %s — 'make setup' 을 먼저 하세요." % CONF)
@@ -1234,6 +1384,7 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
     if not ACCESS_KEY_RE.match(key):
         raise Fail("설정의 ACCESS_KEY 가 올바르지 않습니다 (8~18자 영소문자·숫자·-) — 'make setup'.")
     region, base, sso = region_info(cfg)
+    cancel_reconnect()
     preflight()
     ftop("NAVER Cloud Secure Access 연결")
     line("🔑 접속 키 %s · 지역 %s" % (mask(key), REGIONS[region][3]))
@@ -1294,12 +1445,14 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
         connected = True
         started = st[3] or int(time.time())
         payload = {"access_key": key, "tid": sess.tid, "cid": sess.cid, "token": sess.token,
-                   "user_id": sess.user_id, "source": src, "policy": policy, "started": started}
+                   "user_id": sess.user_id, "source": src, "policy": policy, "started": started, "limit_min": limit_min}
         (watcher or start_watcher)(payload)
         if source_key(src) != cfg.get("TARGET"):
             save_target(src)
         line("✅ 연결 완료 — %s%s%s %s" % (C["g"] + C["b"], st[1], C["r"], dim("(터널 IP)")))
         line("🛡  정책 감시 시작 %s" % dim("(60초마다 재검사, 위반·시간 초과면 자동 해제)"))
+        if limit_min:
+            line("⏱  %d분 뒤 자동으로 끊습니다" % limit_min)
         fbot()
         return 0
     finally:
@@ -1311,8 +1464,11 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
 # ───────────────────────── 명령: down / status / check / setup ─────────────────────────
 def cmd_down(_args):
     ftop("Secure Access 연결 끊기")
+    if cancel_reconnect():
+        line("✅ 다시 연결하려고 기다리던 것을 취소했습니다")
     kinds = {k for _, k, _ in ps_openvpn()}
     if cli_pid():
+        write_private(DOWN_MARK, "")
         line("🔌 터미널 세션 끊는 중…")
         if not stop_cli(interactive=True):
             line("❌ 끊지 못했습니다")
@@ -1394,6 +1550,8 @@ def cmd_status(_args):
         connected = connected or bool(ip)
     if not ("cli" in kinds or "app" in kinds):
         row("no", "tunnel", "연결 안 됨")
+        if reconnect_pid():
+            row("info", "again", "다시 연결하려고 기다리는 중 %s" % dim("(취소: %s down)" % PROG))
     if "sslvpn" in kinds:
         row("info", "ssl-vpn", dim("NAVER Cloud SSL VPN(naver-vpn) 도 실행 중"))
     line()
@@ -1546,6 +1704,8 @@ def cmd_report(_args, probe=None):
     add("실행 중인 openvpn", lambda: ", ".join(k for _, k, _ in ps_openvpn()) or "없음")
     add("터미널 세션 상태", lambda: ((mgmt_state() or ["응답 없음"])[0]) if cli_pid() else "없음")
     add("감시 프로세스", lambda: bool(watcher_pid()))
+    add("끊기면 다시 연결", lambda: c.get("RECONNECT", "on").lower() != "off")
+    add("다시 연결 대기 중", lambda: bool(reconnect_pid()))
     out.append("\n[기기]")
     add("방화벽", lambda: any(f["enabled"] for f in p.firewall()))
     add("화면보호기", lambda: bool(p.screensaver_on()))
@@ -1600,6 +1760,7 @@ def cmd_setup(_args):
 USAGE = """사용법:
   {0}            연결 (브라우저 SSO 로그인 → 기기 정책 검사 → VPN)
   {0} up [대상]  연결 (대상 이름 또는 type:id 지정)
+  {0} up --limit 분   그 시간이 지나면 자동으로 끊음
   {0} select     접속 대상을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
   {0} down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
   {0} status     설치·설정·연결 상태 (앱 세션도 표시)
@@ -1614,7 +1775,7 @@ def main(argv):
     rest = argv[1:]
     table = {"up": cmd_up, "connect": cmd_up, "down": cmd_down, "stop": cmd_down, "disconnect": cmd_down,
              "status": cmd_status, "st": cmd_status, "check": cmd_check, "setup": cmd_setup,
-             "select": cmd_select, "report": cmd_report, "_watch": cmd_watch}
+             "select": cmd_select, "report": cmd_report, "_watch": cmd_watch, "_reconnect": cmd_reconnect}
     if cmd in ("help", "-h", "--help"):
         print(USAGE)
         return 0
