@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"                # 올리면 같은 번호로 릴리스(v0.2.0)를 낸다 — README '릴리스'
 APP_VERSION = "1.2.7"            # 분석한 앱 버전 — 앱이 바뀌면 동작을 다시 확인할 것
 
 PROG = os.path.basename(sys.argv[0]) or "secure-access"   # 안내문에 쓰는 이름: 실행한 이름 그대로 (vpn)
@@ -1341,7 +1341,7 @@ def cmd_status(_args):
     ftop("NAVER Cloud Secure Access — 상태")
     line("%s📦 설치%s" % (C["b"] + C["c"], C["r"]))
     me = os.path.abspath(__file__)
-    row("ok", "client", dim(me))
+    row("ok", "client", "v%s  %s" % (VERSION, dim(me)))
     row("ok" if os.path.exists(WRAPPER) else "no", "wrapper", dim(WRAPPER) if os.path.exists(WRAPPER) else "미설치 (make install)")
     sudoers = "/etc/sudoers.d/secure-access"
     row("ok" if os.path.exists(sudoers) else "warn", "sudoers", dim(sudoers) if os.path.exists(sudoers) else "미설치 (연결 때 맥 암호 필요)")

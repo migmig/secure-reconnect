@@ -1,31 +1,36 @@
 # NAVER Cloud Secure Access 터미널 연결
-#   make setup      설정 (지역·접속 키 — 앱 설정에서 기본값을 가져옴)
-#   make install    설치 (openvpn root 복사본 + root 래퍼 + sudoers + 클라이언트 + vpn 명령)  [sudo]
-#   make alias      vpn 명령을 secure-access 로 연결 (다른 이름: ALIAS=sa)  [sudo]
-#   make uninstall  제거 (설정 유지)  [sudo]
-#   make purge      제거 + 설정 삭제  [sudo]
-#   make status     상태 (앱 세션도 표시)
-#   make check      이 맥의 기기 정책 항목 점검
-#   make test       테스트 (실제 로그인·연결 없음)
+#   도움말은 아래 '##' 설명으로 만든다 — '##@ 묶음 이름', '명령: ## 이모지 설명'. 색은 터미널에서만(NO_COLOR 로 끔).
 .DEFAULT_GOAL := help
-help:
-	@sed -n '2,10p' Makefile | sed 's/^# //'
-setup:
+
+##@ 처음 설치
+setup: ## 🔑 설정: 지역·접속 키 (앱 설정에서 기본값을 가져옴)
 	@./bin/secure-access setup
-install:
+install: ## 📦 설치: 클라이언트 + vpn 명령 (다른 이름: ALIAS=sa) [sudo]
 	@ALIAS="$(ALIAS)" bash tools/install.sh
-alias:
-	@bash tools/alias.sh "$(or $(ALIAS),vpn)"
-uninstall:
-	@bash tools/uninstall.sh
-purge: uninstall
-	rm -rf "$(HOME)/.config/secure-access" "$(HOME)/Library/Application Support/secure-access"
-status:
+
+##@ 평소에
+update: ## 🚀 최신 릴리스로 업데이트 (설정·명령 이름 유지) [sudo]
+	@bash tools/update.sh
+status: ## 📡 설치·연결 상태 (앱 세션도 표시)
 	@./bin/secure-access status
-check:
+check: ## 🩺 이 맥의 기기 정책 항목 점검 (로그인 없음)
 	@./bin/secure-access check
-test:
+alias: ## 🔗 vpn 명령 연결 (다른 이름: ALIAS=sa) [sudo]
+	@bash tools/alias.sh "$(or $(ALIAS),vpn)"
+
+##@ 제거
+uninstall: ## 🧹 제거 (설정은 유지) [sudo]
+	@bash tools/uninstall.sh
+purge: uninstall ## 💣 제거 + 설정까지 삭제 [sudo]
+	rm -rf "$(HOME)/.config/secure-access" "$(HOME)/Library/Application Support/secure-access"
+
+##@ 개발
+test: ## 🧪 테스트 (실제 로그인·연결 없음)
 	@python3 -m unittest discover -s tests -p 'test_*.py' -v
 	@bash tests/test_wrapper.sh
 	@bash tests/test_alias.sh
-.PHONY: help setup install alias uninstall purge status check test
+	@bash tests/test_update.sh
+	@bash tests/test_help.sh
+help: ## 💡 이 도움말
+	@bash tools/help.sh Makefile
+.PHONY: help setup install update alias uninstall purge status check test
