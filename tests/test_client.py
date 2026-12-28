@@ -11,11 +11,15 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -137,6 +141,8 @@ def make_server(fake):
                 return self._send(200, {"public_ip": "203.0.113.7"})
             if not self._authed() or self.headers.get("TenantId") != "tid-1":
                 return self._send(401, {})
+            if p == "/accapi/api/v1/tenant/service/usercheck":
+                return self._send(200, {})
             if p == "/ctrapi/api/v1/access_sources":
                 return self._send(200, {"sources": fake.sources})
             if p == "/ctrapi/api/v1/access_sources/account/acc-123/policy":
@@ -335,6 +341,13 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(sa.load_config()["TARGET"], "")
 
+    def test_limit_option(self):
+        rc, out = self.up(args=["--limit", "2", "개발망"])
+        self.assertEqual((rc, self.watch[0]["limit_min"]), (0, 2), out)
+        for bad in (["--limit"], ["--limit", "0"], ["--limit", "x"]):
+            self.assertEqual(self.up(args=bad)[0], 1)
+        self.assertEqual(len(self.launched), 1)
+
     def test_config_values_cannot_inject_lines(self):
         sa.update_config({"TARGET_NAME": 'x"\nACCESS_KEY="evil-key-1'})
         self.assertEqual(sa.load_config()["ACCESS_KEY"], ACCESS_KEY)
@@ -489,6 +502,172 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(sa.LIBEXEC + "/openvpn", "/usr/local/libexec/secure-access/bin/openvpn")
         # naver-vpn 의 'pkill -f vpn/openvpn' 패턴과 겹치지 않는 경로
         self.assertNotIn("vpn/openvpn", sa.LIBEXEC + "/openvpn")
+
+
+class WatchTest(unittest.TestCase):
+    """감시 프로세스의 자동 끊기 — 가짜 관리 서버, 가짜 openvpn(살아 있음/죽음)."""
+
+    def setUp(self):
+        self.fake = Fake()
+        self.srv = make_server(self.fake)
+        self.probe = Probe()
+        self.alive, self.notes, self.spawned, self.bytes = True, [], [], 0
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+        sa.write_private(sa.CONF, 'REGION="capital"\nACCESS_KEY="%s"\nBASE_URL="http://127.0.0.1:%d"\n'
+                         % (ACCESS_KEY, self.srv.server_address[1]))
+        self.ovpn_log("Initialization Sequence Completed")
+        self.ticks = 0
+        for name, val in {"TICK": 0.001, "POLICY_INTERVAL": 0, "MacProbe": lambda: self.probe, "notify": self.notes.append,
+                          "cli_pid": self.pid, "stop_cli": self.stop, "mgmt_bytes": lambda: self.bytes, "mgmt_state": lambda: None,
+                          "sudo_cleanup": lambda: None, "start_background": lambda c, p: self.spawned.append((c, p))}.items():
+            m = mock.patch.object(sa, name, val)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.remove(sa.OVPN_LOG)
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+
+    def ovpn_log(self, *lines):
+        with open(sa.OVPN_LOG, "w", encoding="utf-8") as f:
+            f.write("".join("2026-12-23 10:00:00 %s\n" % l for l in lines))
+
+    def pid(self):
+        self.ticks += 1
+        if self.ticks > 500:
+            raise AssertionError("감시가 끊지 않음")
+        return 4242 if self.alive else None
+
+    def stop(self, **_kw):
+        self.alive = False
+        self.ovpn_log("SIGTERM[hard,] received, process exiting")
+        return True
+
+    def watch(self, ago=3600, **extra):
+        payload = dict({"access_key": ACCESS_KEY, "tid": "tid-1", "cid": "cid-1", "token": TOKEN, "user_id": USER_ID,
+                        "source": self.fake.sources[0], "policy": self.fake.policy, "started": int(time.time()) - ago}, **extra)
+        with mock.patch.object(sa.sys, "stdin", io.StringIO(json.dumps(payload))):
+            self.assertEqual(sa.cmd_watch([]), 0)
+        self.assertEqual(self.fake.revoked, 1)              # 어떤 이유로 끊겨도 토큰은 폐기
+        self.assertFalse(os.path.exists(sa.SESSION))
+        with open(sa.WATCH_LOG, encoding="utf-8") as f:
+            return f.read()
+
+    def assert_cut(self, reason, log):
+        self.assertIn("연결 종료: " + reason, log)
+        self.assertFalse(self.alive)
+        self.assertEqual(self.spawned, [])                  # 정책으로 끊긴 것은 다시 연결하지 않음
+        self.assertTrue(any(reason in n for n in self.notes), self.notes)
+
+    def test_violation_is_reported_and_cut(self):
+        self.fake.policy["policies"]["device_security"] = device_policy(firewall=True)
+        self.probe.fw = False
+        self.assert_cut("정책 위반: 활성 방화벽이 없습니다.", self.watch())
+        self.assertEqual(len(self.fake.fail_reports), 1)
+
+    def test_session_time_limit(self):
+        self.fake.policy["global_policy"]["session_traffic"] = {"max_session_enable": True, "max_session_time": 30}
+        self.assert_cut("최대 세션 시간 초과", self.watch())
+        self.assertEqual(self.fake.fail_reports, [])
+
+    def test_traffic_limit(self):
+        self.fake.policy["global_policy"]["session_traffic"] = {"traffic_enable": True, "traffic_data": 1, "traffic_data_type": 2}
+        self.bytes = 1024 * 1024 + 1025
+        self.assert_cut("트래픽 한도 초과", self.watch())
+        self.assertEqual(self.fake.fail_reports, [])
+
+    def test_user_limit_reports_nothing(self):
+        self.assert_cut("지정한 2분이 지남", self.watch(ago=121, limit_min=2))
+        self.assertEqual(self.fake.fail_reports, [])
+
+    def test_lost_connection_opens_login(self):
+        self.alive = False
+        self.ovpn_log("Connection reset", "SIGTERM[soft,remote-exit] received, process exiting")
+        self.watch()
+        self.assertEqual([c for c, _ in self.spawned], ["_reconnect"])
+        self.assertNotIn(TOKEN, json.dumps(self.spawned))
+        self.assertIn("로그인 화면", self.notes[-1])
+
+    def test_short_session_or_off_only_notifies(self):
+        self.alive = False
+        self.watch(ago=60)
+        self.assertEqual((self.spawned, len(self.notes)), ([], 1))
+        self.fake.revoked = 0
+        sa.update_config({"RECONNECT": "off"})
+        self.watch()
+        self.assertEqual((self.spawned, len(self.notes)), ([], 2))
+
+    def test_down_is_not_a_lost_connection(self):
+        self.alive = False
+        sa.write_private(sa.DOWN_MARK, "")
+        self.assertIn("(직접 끊음)", self.watch())
+        os.remove(sa.DOWN_MARK)
+        self.fake.revoked = 0
+        self.ovpn_log("SIGTERM[hard,] received, process exiting")   # 래퍼 --down, 시스템 종료
+        self.watch()
+        self.assertEqual((self.spawned, self.notes), ([], []))
+
+
+class ReconnectTest(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+        self.notes, self.ups, self.running, self.reach = [], [], [], True
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        self.addCleanup(shutil.rmtree, sa.CONF_DIR, True)
+        for name, val in {"TICK": 0.001, "RECONNECT_WAIT": 0.05, "notify": self.notes.append, "ps_openvpn": lambda: self.running,
+                          "server_reachable": lambda b: self.reach, "cli_pid": lambda: None}.items():
+            m = mock.patch.object(sa, name, val)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def run_it(self, probe, up=None, policy=None):
+        with mock.patch.object(sa.sys, "stdin", io.StringIO(json.dumps(policy or Fake().policy))):
+            rc = sa.cmd_reconnect([], probe=probe, up=up or self.ups.append)
+        self.assertFalse(os.path.exists(sa.RECONNECT_PID))
+        return rc
+
+    def test_connects_when_user_is_here(self):
+        self.assertEqual(self.run_it(Probe()), 0)
+        self.assertEqual(len(self.ups), 1)
+
+    def test_waits_while_locked_away_or_offline(self):
+        for probe, reach in ((Probe(locked=True), True), (Probe(idle=600), True), (Probe(), False)):
+            self.reach = reach
+            self.assertEqual(self.run_it(probe), 1)
+        self.assertEqual(self.ups, [])
+
+    def test_gives_way_to_existing_connection(self):
+        self.running = [(1, "app", "x")]
+        self.assertEqual(self.run_it(Probe()), 0)
+        self.assertEqual((self.ups, self.notes), ([], []))
+
+    def test_known_violation_stops_before_login(self):
+        pol = Fake().policy
+        pol["policies"]["device_security"] = device_policy(firewall=True)
+        self.assertEqual(self.run_it(Probe(fw=False), policy=pol), 1)
+        self.assertEqual(self.ups, [])
+        self.assertIn("방화벽", self.notes[-1])
+        self.assertEqual(self.run_it(Probe(), policy=pol), 0)
+
+    def test_cancel_and_failure(self):
+        self.assertEqual(self.run_it(Probe(), up=lambda a: os.kill(os.getpid(), signal.SIGTERM) or time.sleep(1)), 0)
+
+        def fail(_a):
+            raise sa.Fail("로그인 안 함")
+        self.assertEqual(self.run_it(Probe(), up=fail), 1)
+        self.assertIn("로그인 안 함", self.notes[-1])
+
+    def test_cancel_real_process_only(self):
+        sa.write_private(sa.RECONNECT_PID, str(os.getppid()))       # 번호만 같은 다른 프로세스
+        self.assertFalse(sa.cancel_reconnect())
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "_reconnect"])
+        sa.write_private(sa.RECONNECT_PID, str(p.pid))
+        threading.Thread(target=p.wait, daemon=True).start()
+        self.assertTrue(sa.cancel_reconnect())
+        self.assertEqual(p.wait(5), -signal.SIGTERM)
 
 
 class ReportTest(unittest.TestCase):
