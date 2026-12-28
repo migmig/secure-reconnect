@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/python.sh — 이 도구에 맞는 Python(3.9 이상, ssl 포함)을 찾고, 없으면 설치한다. 'make setup'·'make install' 이 호출.
+# tools/python.sh — 이 도구에 맞는 Python(3.9 이상, TLS 1.3 지원 ssl 포함)을 찾고, 없으면 설치한다. 'make setup'·'make install' 이 호출.
 #   (인자 없음) : 찾거나 설치해서 경로를 표준 출력으로 (안내문은 표준 오류로)
 #   --find      : 찾기만 한다. 없으면 실패
 #   --shebang   : 찾거나 설치해서, 설치할 클라이언트의 첫 줄(#! 뒤)에 쓸 값을 출력
@@ -18,8 +18,9 @@ usable(){
   [ -x "$1" ] || return 1
   # 명령줄 도구가 없으면 /usr/bin/python3 는 설치 창만 띄우는 껍데기다
   if [ "$1" = /usr/bin/python3 ]; then xcode-select -p >/dev/null 2>&1 || return 1; fi
+  # 관리 서버는 TLS 1.3 만 받는다. macOS 기본 python3 는 LibreSSL 2.8 이라 TLS 1.3 이 없어 접속이 거부된다
   "$1" -c "import sys, ssl
-sys.exit(not (sys.version_info[0] == 3 and sys.version_info[1] >= $MIN_MINOR and sys.prefix == sys.base_prefix))" >/dev/null 2>&1 </dev/null
+sys.exit(not (sys.version_info[0] == 3 and sys.version_info[1] >= $MIN_MINOR and sys.prefix == sys.base_prefix and ssl.HAS_TLSv1_3))" >/dev/null 2>&1 </dev/null
 }
 uv_find(){ "$1" python find --no-project --managed-python "$INSTALL_VER" 2>/dev/null; }
 
@@ -39,7 +40,7 @@ find_python(){
 
 install_python(){
   local uv=uv p tmp
-  note "맞는 Python(3.$MIN_MINOR 이상)이 없어 Python $INSTALL_VER 을 설치합니다"
+  note "맞는 Python(3.$MIN_MINOR 이상, TLS 1.3 지원)이 없어 Python $INSTALL_VER 을 설치합니다"
   if ! command -v uv >/dev/null; then
     if command -v brew >/dev/null; then
       brew install "python@$INSTALL_VER" >&2 || die "Homebrew 로 Python 을 설치하지 못했습니다"
@@ -64,11 +65,11 @@ mode="${1:-}"
 case "$mode" in ""|--find|--shebang) ;; *) die "모르는 인자: $mode";; esac
 if [ -n "${PYTHON:-}" ]; then
   py="$(command -v "$PYTHON" || true)"
-  usable "$py" || die "PYTHON=$PYTHON 은 쓸 수 없습니다 (Python 3.$MIN_MINOR 이상, ssl 포함, 가상환경 아님)"
+  usable "$py" || die "PYTHON=$PYTHON 은 쓸 수 없습니다 (Python 3.$MIN_MINOR 이상, TLS 1.3 지원 ssl 포함, 가상환경 아님)"
   echo "$py"; exit 0
 fi
 if ! py="$(find_python)"; then
-  [ "$mode" != --find ] || die "맞는 Python(3.$MIN_MINOR 이상)이 없습니다 — 'make install' 이 설치해 줍니다"
+  [ "$mode" != --find ] || die "맞는 Python(3.$MIN_MINOR 이상, TLS 1.3 지원)이 없습니다 — 'make install' 이 설치해 줍니다"
   py="$(install_python)"
 fi
 # 평소 쓰는 python3 가 맞으면 그대로 따라가고(업그레이드해도 안 깨짐), 아니면 찾은 경로로 고정한다

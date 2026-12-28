@@ -4,7 +4,8 @@
 
 ## Python 버전
 
-Python 3.9 이상이 필요하고, `make setup`·`make install` 이 알아서 맞춥니다.
+Python 3.9 이상이고 **TLS 1.3 을 지원하는 OpenSSL 판**이어야 하며(관리 서버가 TLS 1.3 만 받습니다.
+macOS 기본 `/usr/bin/python3` 는 LibreSSL 2.8 이라 안 됩니다), `make setup`·`make install` 이 알아서 맞춥니다.
 
 1. 지금 쓰는 `python3` 가 맞으면 그대로 씁니다.
 2. 안 맞으면 이 맥에 있는 다른 Python(Homebrew, python.org, 명령줄 도구, pyenv, uv)을 찾아 씁니다.

@@ -11,7 +11,7 @@ vpn down       # 끊기
 
 ## 처음 한 번
 
-Secure Access 앱이 설치된 맥에서 실행하세요. Python 은 3.9 이상이 필요하며, 없으면 알아서 설치합니다.
+Secure Access 앱이 설치된 맥에서 실행하세요. Python 은 3.9 이상이면서 TLS 1.3 을 지원해야 하며(macOS 기본 python3 는 해당 없음), 없으면 알아서 설치합니다.
 
 ```bash
 git clone https://github.com/migmig/secure-reconnect && cd secure-reconnect
@@ -64,6 +64,7 @@ make update     # 최신 릴리스로 업데이트 (맥 관리자 암호 필요)
 | 앱으로 이미 연결돼 있어 연결이 거부됨 | 앱에서 끊고 다시 `vpn` (둘을 동시에 쓸 수 없음) |
 | Secure Access 앱을 업데이트함 | `make install` 다시 실행 |
 | 설치 때 쓴 Python 을 지움 | `make install` 다시 실행 |
+| `tlsv1 alert protocol version` / TLS 1.3 미지원 안내 | 기본 python3 가 LibreSSL 판. `make install` 로 TLS 1.3 되는 Python 으로 다시 설치 |
 | `vpn` 이라는 다른 프로그램이 있어 설치가 멈춤 | `make install ALIAS=sa` 처럼 다른 이름으로 설치 |
 | 대상 목록에 그룹이 없음 | 목록은 서버가 계정 권한에 따라 줍니다. 관리자에게 그룹 권한을 요청하세요 |
 | `make update` 가 멈춤 | 연결 중이거나, 폴더의 파일을 고쳤거나, `main` 브랜치가 아닌 경우입니다. 화면의 안내를 따르세요 |

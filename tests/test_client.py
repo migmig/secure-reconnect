@@ -758,5 +758,37 @@ ssl.SSLError: bad cert for db.corp.example에서 실패
             self.setUp()
 
 
+class Tls13Test(unittest.TestCase):
+    """관리 서버는 TLS 1.3 만 받는다 — 지원하지 않는 Python 이면 이유를 알려 준다."""
+
+    def run_main(self, argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = sa.main(argv)
+        return rc, err.getvalue()
+
+    def test_connect_commands_stop_early_without_tls13(self):
+        with mock.patch.object(sa, "tls13_missing", return_value=True):
+            for cmd in ("up", "select", "setup"):
+                rc, out = self.run_main([cmd])
+                self.assertEqual(rc, 1, cmd)
+                self.assertIn("TLS 1.3", out)
+
+    def test_other_commands_unaffected(self):
+        with mock.patch.object(sa, "tls13_missing", return_value=True):
+            rc, _ = self.run_main(["--version"])
+        self.assertEqual(rc, 0)
+
+    def test_protocol_version_alert_explained(self):
+        err = sa.ApiError(None, None, "/x", unreachable=True,
+                          reason="[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version")
+        s = sa.Session.__new__(sa.Session)
+        s.access_key = "k"
+        s.api = mock.Mock(call=mock.Mock(side_effect=err))
+        with self.assertRaises(sa.Fail) as cm:
+            s.login(False)
+        self.assertIn("TLS 1.3", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
