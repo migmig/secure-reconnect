@@ -176,6 +176,8 @@ naver-vpn 의 openvpn 을 끄지 않습니다. 다만 **naver-vpn 쪽 래퍼는 
 make test       # 실제 서버·SSO·openvpn·sudo 없이: 가짜 서버로 전체 흐름 + 정책 판정 + 래퍼 허용 목록
 ```
 
+PR 을 올리거나 `main` 에 머지하면 GitHub 이 macOS 에서 같은 테스트를 돌립니다. 릴리스는 `main` 의 테스트가 통과한 뒤에 냅니다.
+
 ## 제거
 
 ```bash

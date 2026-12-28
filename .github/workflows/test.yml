@@ -1,0 +1,35 @@
+# PR 과 main 에서 'make test' 를 macOS 로 돌린다 (실제 로그인·연결·설치 없음)
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS 기본 도구        # 아무것도 더 설치하지 않은 맥: bash 3.2, 명령줄 도구의 python3
+            path: /usr/bin:/bin:/usr/sbin:/sbin
+          - name: Homebrew 있는 맥
+            path: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: make test
+        env:
+          TOOLS_PATH: ${{ matrix.path }}
+        run: |
+          [ -z "$TOOLS_PATH" ] || export PATH="$TOOLS_PATH"
+          sw_vers -productVersion; bash --version | head -n 1; "$(bash tools/python.sh --find)" --version
+          make test
