@@ -232,6 +232,17 @@ class ApiError(Exception):
         return self.data.get("err_code") if isinstance(self.data, dict) else None
 
 
+def tls13_missing():
+    """관리 서버는 TLS 1.3 만 받는다. macOS 기본 python3(LibreSSL 2.8)처럼 지원하지 않는 Python 인가."""
+    return not ssl.HAS_TLSv1_3
+
+
+def tls13_help():
+    return ("관리 서버는 TLS 1.3 만 받습니다 (지금 Python %s · %s). "
+            "받아 둔 폴더에서 'make install' 을 다시 하면 맞는 Python 을 찾거나 설치합니다."
+            % (platform.python_version(), ssl.OPENSSL_VERSION))
+
+
 def tls_context():
     """인증서를 검증하는 TLS 설정. python.org 판 Python 은 'Install Certificates.command' 를 돌리기 전에는
     신뢰 CA 가 하나도 없어 모든 서버를 거부하므로, 그때만 macOS 의 CA 묶음을 쓴다.
@@ -402,6 +413,8 @@ class Session:
             if e.bad_cert:
                 raise Fail("서버 인증서를 검증하지 못했습니다 (접속 키 문제가 아님). "
                            "Python 의 CA 설정이나 네트워크의 TLS 검사 장비를 확인하세요: %s" % e)
+            if "ALERT_PROTOCOL_VERSION" in str(e).upper().replace(" ", "_"):
+                raise Fail("서버가 TLS 버전을 거부했습니다 (접속 키 문제가 아님). %s" % tls13_help())
             if e.unreachable:
                 raise Fail("관리 서버에 연결할 수 없습니다 (접속 키 문제가 아님): %s" % (e.err_msg or e))
             raise Fail("접속 키 확인 실패: %s" % (e.err_msg or e))
@@ -1812,6 +1825,8 @@ def main(argv):
         print(USAGE, file=sys.stderr)
         return 1
     try:
+        if table[cmd] in (cmd_up, cmd_select, cmd_setup) and tls13_missing():
+            raise Fail("이 Python 은 TLS 1.3 을 지원하지 않아 접속할 수 없습니다. %s" % tls13_help())
         return table[cmd](rest) or 0
     except Fail as e:
         errm(str(e))
