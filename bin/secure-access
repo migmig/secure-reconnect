@@ -39,7 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.3.0"                # 올리면 같은 번호로 릴리스(v0.3.0)를 낸다 — README '릴리스'
+VERSION = "0.3.1"                # 올리면 같은 번호로 릴리스(v0.3.1)를 낸다 — README '릴리스'
 APP_VERSION = "1.2.7"            # 분석한 앱 버전 — 앱이 바뀌면 동작을 다시 확인할 것
 
 PROG = os.path.basename(sys.argv[0]) or "secure-access"   # 안내문에 쓰는 이름: 실행한 이름 그대로 (vpn)
@@ -209,7 +209,16 @@ def region_info(cfg):
     if region not in REGIONS:
         raise Fail("알 수 없는 지역: %s (가능: %s)" % (region, ", ".join(REGIONS)))
     _, base, sso, _ = REGIONS[region]
-    return region, cfg.get("BASE_URL") or base, cfg.get("SSO_HOST") or sso
+    base = cfg.get("BASE_URL") or base
+    sso = cfg.get("SSO_HOST") or sso
+    u = urllib.parse.urlparse(base)
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")):
+        raise Fail("BASE_URL 은 https:// 주소여야 합니다: %s" % base)
+    if not u.hostname:
+        raise Fail("BASE_URL 이 올바르지 않습니다: %s" % base)
+    if not re.match(r"^[A-Za-z0-9.-]+(?::[0-9]+)?$", sso):
+        raise Fail("SSO_HOST 가 올바르지 않습니다: %s" % sso)
+    return region, base, sso
 
 
 ACCESS_KEY_RE = re.compile(r"^[a-z0-9-]{8,18}$")   # 앱의 접속 키 규칙
@@ -508,12 +517,13 @@ class MacProbe:
         return sh("defaults -currentHost read com.apple.screensaver idleTime").strip() != "0"
 
     def os_password_set(self):
-        p = subprocess.run('dscl . -authonly "$USER" ""', shell=True, capture_output=True, text=True, timeout=45)
+        user = os.environ.get("USER") or os.getlogin()
+        p = subprocess.run(["/usr/bin/dscl", ".", "-authonly", user, ""], capture_output=True, text=True, timeout=45)
         if p.returncode == 0:
             return p.stdout.strip() != ""
         if "eDSAuthFailed" in p.stderr:
             return True
-        raise RuntimeError("Command failed: dscl . -authonly $USER \"\"\n" + p.stderr.strip())
+        raise RuntimeError("Command failed: dscl . -authonly %s \"\"\n%s" % (user, p.stderr.strip()))
 
     def processes(self):
         out = sh(["ps", "-axwwo", "pid=,comm="])
@@ -1469,7 +1479,10 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
         write_private(PROFILE, text)
         write_private(AUTH, auth_text(key, sess.user_id, sess.token))
         line("🔌 VPN 연결 중…  %s" % dim("(맥 관리자 암호를 물으면 sudoers 가 아직 없는 것)"))
-        rc = (launcher or launch)()
+        try:
+            rc = (launcher or launch)()
+        finally:
+            remove_conn_files()
         if rc != 0:
             raise Fail("openvpn 실행 실패 (종료코드 %d)" % rc)
         st = (waiter or wait_connected)()

@@ -293,6 +293,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.fake.fail_reports, [])
         self.assertNotIn(TOKEN, out)
         self.assertIn("10.255.0.9", out)
+        # 래퍼 복사 후 사용자 폴더의 인증·프로필 파일은 즉시 삭제
+        self.assertFalse(os.path.exists(sa.AUTH))
+        self.assertFalse(os.path.exists(sa.PROFILE))
 
     def two_sources(self):
         self.fake.sources = [{"target_type": "account", "target_id": "acc-999", "name": "운영망"},
@@ -426,6 +429,14 @@ class FlowTest(unittest.TestCase):
         rc, out = self.up()
         self.assertEqual(rc, 1)
         self.assertEqual(self.launched, [])
+
+    def test_region_info_rejects_insecure_overrides(self):
+        with self.assertRaises(sa.Fail):
+            sa.region_info({"REGION": "capital", "BASE_URL": "http://evil.example.com"})
+        with self.assertRaises(sa.Fail):
+            sa.region_info({"REGION": "capital", "SSO_HOST": "evil.example.com/inject"})
+        _, base, sso = sa.region_info({"REGION": "capital", "BASE_URL": "http://127.0.0.1:9999", "SSO_HOST": "sso.example.com"})
+        self.assertEqual((base, sso), ("http://127.0.0.1:9999", "sso.example.com"))
 
 
 class TlsTest(unittest.TestCase):

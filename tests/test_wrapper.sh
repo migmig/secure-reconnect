@@ -48,6 +48,18 @@ expect reject "dev tap"                            "dev tap"
 expect reject "-- 붙인 금지 지시어"                "--up /tmp/x"
 expect reject "닫히지 않은 블록"                   "<tls-crypt>"
 expect ok     "인라인 tls-crypt"                   $'<tls-crypt>\nxx\n</tls-crypt>'
+expect reject "인라인 블록 \\r\\r 탈출 시도"       $'client\n<ca>\n</ca>\r\r\nplugin /tmp/evil.so\n<ca>\n</ca>'
+expect reject "인라인 블록 \\f 제어문자 탈출 시도"  $'client\n<ca>\n</ca>\f\nplugin /tmp/evil.so\n<ca>\n</ca>'
+expect reject "인라인 블록 내 허용되지 않은 줄"     $'<ca>\nplugin /tmp/evil.so\n</ca>'
+expect reject "250바이트 초과 긴 줄(주석 분할)"     "# $(printf '%260s' '' | tr ' ' a)"
+expect reject "remote 루프백(127.0.0.1)"           "remote 127.0.0.1 1194"
+expect reject "remote 사설 IP(10.0.0.1)"           "remote 10.0.0.1 443"
+expect reject "remote 사설 IP(192.168.1.1)"        "remote 192.168.1.1 443"
+expect reject "remote 사설 IP(172.16.0.1)"         "remote 172.16.0.1 443"
+expect reject "remote localhost"                   "remote localhost 443"
+expect ok     "remote 공인 IP + 프로토콜"          "remote 203.0.113.10 443 tcp4-client"
+expect reject "verb 과다 로깅(11)"                 "verb 11"
+expect ok     "verb 허용 범위(4)"                  "verb 4"
 if printf '' | bash "$W" --validate 2>/dev/null; then fail=$((fail+1)); echo "  ❌ 빈 프로필 통과"; else pass=$((pass+1)); echo "  ✅ reject  빈 프로필"; fi
 # root 가 아닐 때 --up 은 거부
 if bash "$W" --up 2>/dev/null; then fail=$((fail+1)); echo "  ❌ 비root --up 통과"; else pass=$((pass+1)); echo "  ✅ reject  root 아닌 --up"; fi

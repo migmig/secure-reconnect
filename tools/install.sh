@@ -66,13 +66,14 @@ for f in $FILES; do
   sudo install -o root -g wheel -m "$mode" "$STAGE/$f" "$LIBEXEC/$f"
 done
 # 복사본 검증: 서명된 바이너리는 Team ID 로, 나머지는 (서명이 확인된) 앱의 파일과 해시 비교
+fail_libexec(){ sudo rm -rf "$LIBEXEC"; die "$@"; }
 for f in openvpn MCProvider.dylib libMagicCrypto.dylib libssl.3.dylib libcrypto.3.dylib liblz4.1.dylib liblzo2.2.dylib; do
   codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM\"" "$LIBEXEC/$f" \
-    || die "복사본 서명 검증 실패: $f"
+    || fail_libexec "복사본 서명 검증 실패: $f"
 done
-codesign --verify --deep --strict "$APP" || die "복사 중 앱이 바뀌었습니다 — 다시 설치하세요."
+codesign --verify --deep --strict "$APP" || fail_libexec "복사 중 앱이 바뀌었습니다 — 다시 설치하세요."
 for f in $FILES; do
-  [ "$(shasum -a 256 < "$VPN/$f")" = "$(shasum -a 256 < "$LIBEXEC/$f")" ] || die "복사본 해시 불일치: $f"
+  [ "$(shasum -a 256 < "$VPN/$f")" = "$(shasum -a 256 < "$LIBEXEC/$f")" ] || fail_libexec "복사본 해시 불일치: $f"
 done
 printf 'app_version=%s\n' "$ver" | sudo tee "$LIBROOT/VERSION" >/dev/null
 say "   ✅ openvpn 복사본  $LIBEXEC (root 소유)"

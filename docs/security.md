@@ -37,3 +37,5 @@ NOPASSWD 래퍼가 임의 설정·스크립트를 root 로 돌리면 곧 root �
 5. **자기 openvpn 만 끕니다.** `--down` 은 pid 파일의 프로세스가 복사본 경로로 실행된 openvpn 일 때만
    종료합니다(앱·naver-vpn 의 openvpn 은 건드리지 않음). 복사본 경로에는 `vpn/openvpn` 이 들어가지 않아
    naver-vpn 의 `pkill -f vpn/openvpn` 에도 걸리지 않습니다.
+
+자세한 보안 점검 결과와 개선 내역은 [보안 점검 및 개선 내역](security-review.md)을 참고하세요.

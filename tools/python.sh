@@ -9,6 +9,8 @@ MIN_MINOR=9                       # 3.9 = macOS 명령줄 도구의 python3. 테
 INSTALL_VER=3.13                  # 맞는 Python 이 없을 때 설치할 버전
 DIRS="${PY_DIRS-/opt/homebrew/bin /usr/local/bin /Library/Frameworks/Python.framework/Versions/Current/bin /usr/bin}"
 UV_URL=https://astral.sh/uv/install.sh
+UV_TMP=""
+trap 'rm -rf "${UV_TMP:-}"' EXIT
 
 note(){ printf '│  %s\n' "$*" >&2; }
 die(){ printf '❌ %s\n' "$*" >&2; exit 1; }
@@ -48,8 +50,9 @@ install_python(){
       usable "$p" || die "설치한 Python 을 쓸 수 없습니다: $p"
       echo "$p"; return
     fi
-    # uv 는 임시 폴더에만 받는다 (PATH·셸 설정은 그대로, 임시 폴더는 macOS 가 정리)
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/secure-access-uv.XXXXXX")"
+    # uv 는 임시 폴더에만 받는다 (PATH·셸 설정은 그대로, 종료 시 자동 정리)
+    UV_TMP="$(mktemp -d "${TMPDIR:-/tmp}/secure-access-uv.XXXXXX")"
+    tmp="$UV_TMP"
     note "uv 를 임시 폴더에 받습니다 ($UV_URL)"
     curl --proto '=https' --tlsv1.2 -fsSL "$UV_URL" -o "$tmp/install.sh" || die "uv 를 받지 못했습니다 — 네트워크를 확인하세요"
     UV_UNMANAGED_INSTALL="$tmp/bin" sh "$tmp/install.sh" >&2 || die "uv 를 준비하지 못했습니다"
