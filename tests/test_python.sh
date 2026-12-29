@@ -2,7 +2,7 @@
 # tools/python.sh — 가짜 python·uv·brew·curl 로 검사 (실제 설치·네트워크 없음)
 # 경우마다 임시 폴더 안에 새 폴더를 쓴다 (임시 폴더는 macOS 가 정리)
 set -u
-cd "$(dirname "$0")/.."; ROOT="$(mktemp -d)"; pass=0; fail=0; n=0; PY=
+cd "$(dirname "$0")/.."; ROOT="$(mktemp -d)"; trap 'rm -rf "$ROOT"' EXIT; pass=0; fail=0; n=0; PY=
 ok(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "  ✅ $1"; else fail=$((fail+1)); echo "  ❌ $1 ($2 ≠ $3)"; fi; }
 fake(){ mkdir -p "$(dirname "$1")"; printf '#!/bin/sh\n%s\n' "$2" > "$1"; chmod +x "$1"; }
 new(){ n=$((n+1)); T="$ROOT/$n"; mkdir -p "$T/bin" "$T/tmp"; fake "$T/bin/python3" 'exit 1'; }   # 기본 python3 는 구버전

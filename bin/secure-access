@@ -906,7 +906,8 @@ def ps_openvpn():
 def cli_pid():
     """우리 openvpn 의 pid — pid 파일의 pid 가 살아 있고 실행 파일이 우리 복사본일 때만."""
     try:
-        pid = int(open(PIDFILE).read().strip())
+        with open(PIDFILE, encoding="utf-8") as f:
+            pid = int(f.read().strip())
     except (OSError, ValueError):
         return None
     for p, kind, _ in ps_openvpn():
@@ -1023,15 +1024,42 @@ def sudo_cleanup():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+NOTIFY_SCRIPT = (
+    "on run argv",
+    'display notification (item 1 of argv) with title "Secure Access (터미널)"',
+    "end run",
+)
+
+
 def notify(text):
-    subprocess.run(["/usr/bin/osascript", "-e",
-                    'display notification %s with title "Secure Access (터미널)"' % json.dumps(text)],
-                   check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cmd = ["/usr/bin/osascript"]
+    for ln in NOTIFY_SCRIPT:
+        cmd += ["-e", ln]
+    cmd += ["--", str(text)]
+    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ───────────────────────── 감시(연결 중 정책 재검사) ─────────────────────────
+WATCH_LOG_MAX = 512 * 1024   # 512KB 초과 시 watch.log.1 로 1회 로테이션
+
+
+def rotate_watch_log(max_bytes=WATCH_LOG_MAX):
+    try:
+        if os.path.getsize(WATCH_LOG) > max_bytes:
+            os.replace(WATCH_LOG, WATCH_LOG + ".1")
+    except OSError:
+        pass
+
+
+def open_watch_log():
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    os.chmod(CONF_DIR, 0o700)
+    fd = os.open(WATCH_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
 def wlog(s):
-    with open(WATCH_LOG, "a", encoding="utf-8") as f:
+    with open_watch_log() as f:
         f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), s))
 
 
@@ -1039,10 +1067,52 @@ def save_session(d):
     write_private(SESSION, json.dumps(d, ensure_ascii=False, indent=1))
 
 
+def read_session():
+    try:
+        with open(SESSION, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def remove_own_session(pid=None):
+    pid = os.getpid() if pid is None else pid
+    s = read_session()
+    if s is not None and s.get("watch_pid") != pid:
+        return
+    try:
+        os.remove(SESSION)
+    except FileNotFoundError:
+        pass
+
+
+def policy_limits(policy, limit_min=None):
+    stt = (policy.get("global_policy") or {}).get("session_traffic") or {}
+    sess_limits = []
+    if limit_min:
+        sess_limits.append(int(limit_min) * 60)
+    if stt.get("max_session_enable") and (stt.get("max_session_time") or 0) > 0:
+        sess_limits.append(int(stt["max_session_time"]) * 60)
+    session_limit_sec = min(sess_limits) if sess_limits else None
+    traffic_limit_kb = None
+    if stt.get("traffic_enable"):
+        unit = {1: 1, 2: 1024, 3: 1024 ** 2, 4: 1024 ** 3}.get(stt.get("traffic_data_type"), 0)
+        lim = (stt.get("traffic_data") or 0) * unit
+        if lim > 0:
+            traffic_limit_kb = lim
+    return session_limit_sec, traffic_limit_kb
+
+
+class _WatchStop(Exception):
+    """SIGTERM 으로 감시 루프를 즉시 깨워 정상 종료(토큰 폐기·정리)로 보낸다."""
+
+
 def cmd_watch(_args):
     """`up` 이 띄운다. 세션 정보(토큰 포함)는 stdin 으로만 받는다 — 인자·환경변수에 두지 않는다."""
     s = json.loads(sys.stdin.read())
     sys.stdin.close()
+    rotate_watch_log()
     cfg = load_config() or {}
     _, base, sso = region_info(cfg)
     api = Api(base)
@@ -1050,107 +1120,136 @@ def cmd_watch(_args):
     sess.tid, sess.cid, sess.token, sess.user_id = s["tid"], s["cid"], s["token"], s["user_id"]
     src, policy, started = s["source"], s["policy"], s["started"]
     limit_min = s.get("limit_min")
+    my_ovpn_pid = s.get("ovpn_pid")
     ctx = AccessContext(MacProbe(), api)
-    state = {"watch_pid": os.getpid(), "target": src.get("name") or source_key(src),   # report 가 이 값으로 가리므로 이름만
+    sess_lim, traf_lim = policy_limits(policy, limit_min)
+    state = {"watch_pid": os.getpid(), "ovpn_pid": my_ovpn_pid,
+             "target": src.get("name") or source_key(src),   # report 가 이 값으로 가리므로 이름만
              "target_kind": kind_label(src.get("target_type")),
-             "user": mask(sess.user_id), "started": started, "last_check": None, "last_result": "시작"}
+             "user": mask(sess.user_id), "started": started,
+             "session_limit_sec": sess_lim, "traffic_limit_kb": traf_lim,
+             "last_check": None, "last_result": "시작"}
     save_session(state)
     wlog("감시 시작 (대상 %s, 사용자 %s)" % (source_label(src), state["user"]))
     reason, gone, next_policy, warned = None, 0, time.time() + POLICY_INTERVAL, False
-    while True:
-        time.sleep(TICK)
-        if not cli_pid():
-            gone += 1
-            if gone >= 2:
+    stopped_by_signal, replaced = False, False
+    old_term = signal.getsignal(signal.SIGTERM)
+
+    def on_term(*_):
+        raise _WatchStop()
+
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        while True:
+            time.sleep(TICK)
+            cur = cli_pid()
+            if my_ovpn_pid is not None and cur is not None and cur != my_ovpn_pid:
+                replaced = True
                 reason = reason or "openvpn 종료"
                 break
-            continue
-        gone = 0
-        if limit_min and time.time() - started > limit_min * 60:
-            reason = "지정한 %d분이 지남" % limit_min
-            stop_cli(interactive=False)
-            continue
-        stt = (policy.get("global_policy") or {}).get("session_traffic") or {}
-        if stt.get("max_session_enable"):
-            limit = stt.get("max_session_time", 0) * 60
-            el = time.time() - started
-            if not warned and el >= limit - 60:
-                warned = True
-                notify("최대 세션 시간이 1분 남았습니다. 곧 연결이 해제됩니다.")
-            if el > limit:
-                reason = "최대 세션 시간 초과"
-                stop_cli(interactive=False)
+            if not cur:
+                gone += 1
+                if gone >= 2:
+                    reason = reason or "openvpn 종료"
+                    break
                 continue
-        if stt.get("traffic_enable"):
-            unit = {1: 1, 2: 1024, 3: 1024 ** 2, 4: 1024 ** 3}.get(stt.get("traffic_data_type"), 0)
-            lim_kb = (stt.get("traffic_data") or 0) * unit
-            used = mgmt_bytes()
-            if lim_kb > 0 and used is not None and used / 1024 > lim_kb:
-                reason = "트래픽 한도 초과"
-                stop_cli(interactive=False)
+            gone = 0
+            if limit_min and time.time() - started > limit_min * 60:
+                reason = "지정한 %d분이 지남" % limit_min
+                if stop_cli(interactive=False):
+                    break
                 continue
-        if time.time() < next_policy:
-            continue
-        next_policy = time.time() + POLICY_INTERVAL
-        try:
-            policy = sess.policy(src)
-        except ApiError as e:
-            if e.status == 404:
-                reason = "접속 대상 권한이 회수됨"
-            elif e.status == 401:
-                reason = "인증 만료"
-            if reason:
-                stop_cli(interactive=False)
+            stt = (policy.get("global_policy") or {}).get("session_traffic") or {}
+            if stt.get("max_session_enable"):
+                limit = stt.get("max_session_time", 0) * 60
+                el = time.time() - started
+                if not warned and el >= limit - 60:
+                    warned = True
+                    notify("최대 세션 시간이 1분 남았습니다. 곧 연결이 해제됩니다.")
+                if el > limit:
+                    reason = "최대 세션 시간 초과"
+                    if stop_cli(interactive=False):
+                        break
+                    continue
+            if stt.get("traffic_enable"):
+                unit = {1: 1, 2: 1024, 3: 1024 ** 2, 4: 1024 ** 3}.get(stt.get("traffic_data_type"), 0)
+                lim_kb = (stt.get("traffic_data") or 0) * unit
+                used = mgmt_bytes()
+                if lim_kb > 0 and used is not None and used / 1024 > lim_kb:
+                    reason = "트래픽 한도 초과"
+                    if stop_cli(interactive=False):
+                        break
+                    continue
+            if time.time() < next_policy:
                 continue
-            wlog("정책 조회 실패(이전 정책 유지): %s" % e)
-        st = mgmt_state()
-        server = st[2] if st else None
-        res = ctx.check_all(policy, True, sess, vpn_server=server)
-        v = violations(res)
-        state["last_check"] = time.strftime("%H:%M:%S")
-        if v:
-            state["last_result"] = "위반: " + " / ".join(v)
-            save_session(state)
-            reason = "정책 위반: " + " / ".join(v)
+            next_policy = time.time() + POLICY_INTERVAL
             try:
-                r = sess.report_fail(v)
-                if r.get("locked"):
-                    notify("정책 위반으로 계정이 잠겼습니다. 소명을 제출해 주세요.")
+                policy = sess.policy(src)
+                state["session_limit_sec"], state["traffic_limit_kb"] = policy_limits(policy, limit_min)
             except ApiError as e:
-                wlog("실패 보고 실패: %s" % e)
-            stop_cli(interactive=False)
-            continue
-        if unreachable(res):
-            reason = "관리 서버에 연결할 수 없음"
-            stop_cli(interactive=False)
-            continue
-        if allowed_time(res) == "ended":
-            reason = "허용된 접속 시간 종료"
-            stop_cli(interactive=False)
-            continue
-        state["last_result"] = "정상"
-        save_session(state)
-    on_purpose = reason == "openvpn 종료" and ended_on_purpose(started)
+                if e.status == 404:
+                    reason = "접속 대상 권한이 회수됨"
+                elif e.status == 401:
+                    reason = "인증 만료"
+                if reason:
+                    if stop_cli(interactive=False):
+                        break
+                    continue
+                wlog("정책 조회 실패(이전 정책 유지): %s" % e)
+            st = mgmt_state()
+            server = st[2] if st else None
+            res = ctx.check_all(policy, True, sess, vpn_server=server)
+            v = violations(res)
+            state["last_check"] = time.strftime("%H:%M:%S")
+            if v:
+                state["last_result"] = "위반: " + " / ".join(v)
+                save_session(state)
+                reason = "정책 위반: " + " / ".join(v)
+                try:
+                    r = sess.report_fail(v)
+                    if r.get("locked"):
+                        notify("정책 위반으로 계정이 잠겼습니다. 소명을 제출해 주세요.")
+                except ApiError as e:
+                    wlog("실패 보고 실패: %s" % e)
+                if stop_cli(interactive=False):
+                    break
+                continue
+            if unreachable(res):
+                reason = "관리 서버에 연결할 수 없음"
+                if stop_cli(interactive=False):
+                    break
+                continue
+            if allowed_time(res) == "ended":
+                reason = "허용된 접속 시간 종료"
+                if stop_cli(interactive=False):
+                    break
+                continue
+            state["last_result"] = "정상"
+            save_session(state)
+    except _WatchStop:
+        stopped_by_signal = True
+        reason = reason or "openvpn 종료"
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+    on_purpose = stopped_by_signal or replaced or (reason == "openvpn 종료" and ended_on_purpose(started))
     again = not on_purpose and should_reconnect(reason, started, cfg)
     wlog("연결 종료: %s%s" % (reason, " (직접 끊음)" if on_purpose else ""))
     if not on_purpose:
         notify("연결이 끊겼습니다: %s%s" % (reason, " — 곧 로그인 화면을 엽니다." if again else ""))
     ok = sess.revoke()
     wlog("토큰 폐기 %s" % ("완료" if ok else "실패(서버 오류) — 만료되면 무효"))
-    remove_conn_files()
-    sudo_cleanup()
-    try:
-        os.remove(SESSION)
-    except FileNotFoundError:
-        pass
+    if not replaced:
+        remove_conn_files()
+        sudo_cleanup()
+    remove_own_session()
     if again:
         start_background("_reconnect", policy)
     return 0
 
 
 def start_background(cmd, payload):
-    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
-    with open(WATCH_LOG, "a") as log:
+    rotate_watch_log()
+    with open_watch_log() as log:
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), cmd], stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL if cmd == "_reconnect" else log, stderr=log,
                              start_new_session=True, close_fds=True)
@@ -1164,12 +1263,36 @@ def start_watcher(payload):
 
 
 def watcher_pid():
+    s = read_session()
+    pid = s.get("watch_pid") if s else None
+    if not isinstance(pid, int) or pid <= 0:
+        return None
     try:
-        pid = json.load(open(SESSION)).get("watch_pid")
         os.kill(pid, 0)
         return pid
-    except (OSError, ValueError, TypeError, AttributeError):
+    except OSError:
         return None
+
+
+def stop_watcher(wait=5):
+    pid = watcher_pid()
+    if not pid or pid == os.getpid():
+        return False
+    try:
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    if not cmd.rstrip().endswith(" _watch"):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    for _ in range(int(wait * 10)):
+        if not watcher_pid():
+            return True
+        time.sleep(0.1)
+    return not watcher_pid()
 
 
 # ───────────────────────── 끊긴 뒤 다시 연결 ─────────────────────────
@@ -1276,7 +1399,8 @@ def cmd_reconnect(_args, probe=None, up=None):
 def reconnect_pid():
     """기다리는 프로세스의 pid (자기 자신과, 번호만 같은 다른 프로세스는 제외)."""
     try:
-        pid = int(open(RECONNECT_PID).read())
+        with open(RECONNECT_PID, encoding="utf-8") as f:
+            pid = int(f.read())
         cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
     except (OSError, ValueError):
         return None
@@ -1494,7 +1618,8 @@ def cmd_up(args, open_browser=default_browser, probe=None, launcher=None, waiter
         connected = True
         started = st[3] or int(time.time())
         payload = {"access_key": key, "tid": sess.tid, "cid": sess.cid, "token": sess.token,
-                   "user_id": sess.user_id, "source": src, "policy": policy, "started": started, "limit_min": limit_min}
+                   "user_id": sess.user_id, "source": src, "policy": policy, "started": started,
+                   "limit_min": limit_min, "ovpn_pid": cli_pid()}
         (watcher or start_watcher)(payload)
         if source_key(src) != cfg.get("TARGET"):
             save_target(src)
@@ -1523,7 +1648,10 @@ def cmd_down(_args):
             line("❌ 끊지 못했습니다")
             fbot()
             return 1
-        line("✅ 연결 끊김 %s" % dim("(토큰 폐기·파일 정리는 감시 프로세스가 마칩니다)"))
+        if stop_watcher():
+            line("✅ 연결 끊김 (토큰 폐기·정리 완료)")
+        else:
+            line("✅ 연결 끊김 %s" % dim("(토큰 폐기·파일 정리는 감시 프로세스가 마칩니다)"))
     elif "app" in kinds:
         line("ℹ️  앱이 연결한 세션입니다 — 앱에서 끊으세요 (이 명령은 앱 세션을 건드리지 않습니다).")
     else:
@@ -1543,6 +1671,25 @@ def sha256_file(p):
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def fmt_duration(sec):
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return "%d시간 %d분" % (h, m)
+    if m:
+        return "%d분" % m
+    return "%d초" % s
+
+
+def fmt_bytes(b):
+    val = float(b)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return ("%dB" % int(val)) if unit == "B" else ("%.1f%s" % (val, unit))
+        val /= 1024.0
 
 
 def cmd_status(_args):
@@ -1587,10 +1734,22 @@ def cmd_status(_args):
         else:
             row("warn", "tunnel", "openvpn 실행 중(pid %d) · 관리 포트 응답 없음" % cli_pid())
         wp = watcher_pid()
-        if wp:
-            s = json.load(open(SESSION))
+        s = read_session() if wp else None
+        if wp and s:
             row("ok", "watch", "pid %d · 대상 %s · 마지막 검사 %s %s" % (wp, "%s (%s)" % (s.get("target"), s["target_kind"]) if s.get("target_kind") else s.get("target"), s.get("last_check") or "-",
                                                                    dim(s.get("last_result") or "")))
+            usage = []
+            if s.get("session_limit_sec") and s.get("started"):
+                rem = int(s["started"]) + int(s["session_limit_sec"]) - int(time.time())
+                usage.append("남은 시간 %s" % fmt_duration(rem))
+            used = mgmt_bytes()
+            if used is not None:
+                if s.get("traffic_limit_kb"):
+                    usage.append("트래픽 %s / %s" % (fmt_bytes(used), fmt_bytes(s["traffic_limit_kb"] * 1024)))
+                else:
+                    usage.append("트래픽 %s" % fmt_bytes(used))
+            if usage:
+                row("info", "usage", " · ".join(usage))
         else:
             row("no", "watch", "감시 프로세스 없음 — 정책 재검사가 안 됩니다. '%s down' 뒤 다시 연결하세요." % PROG)
     if "app" in kinds:
@@ -1621,20 +1780,28 @@ def cmd_check(_args, probe=None):
     ftop("기기 정책 항목 점검 (로컬, 읽기 전용)")
     line(dim("서버 정책이 켠 항목만 실제로 판정됩니다. 위반이면 앱처럼 서버에 보고되고 계정이 잠길 수 있어요."))
 
-    def item(label, fn, good):
+    def item(label, fn, good, hint=None):
         try:
             v = fn()
-            row("ok" if good(v) else "warn", label, str(v))
+            ok = good(v)
+            row("ok" if ok else "warn", label, str(v))
+            if not ok and hint:
+                line("        %s" % dim("↳ " + hint))
         except Exception as e:
             row("no", label, "검사 실패 → 정책이 켜져 있으면 위반: %s" % str(e).splitlines()[-1][:80])
-    item("방화벽", lambda: "켜짐" if any(f["enabled"] for f in p.firewall()) else "꺼짐", lambda v: v == "켜짐")
-    item("화면보호기", lambda: "켜짐" if p.screensaver_on() else "꺼짐(idleTime 0)", lambda v: v == "켜짐")
+            if hint:
+                line("        %s" % dim("↳ " + hint))
+    item("방화벽", lambda: "켜짐" if any(f["enabled"] for f in p.firewall()) else "꺼짐", lambda v: v == "켜짐",
+         hint="시스템 설정 → 네트워크 → 방화벽을 켜세요")
+    item("화면보호기", lambda: "켜짐" if p.screensaver_on() else "꺼짐(idleTime 0)", lambda v: v == "켜짐",
+         hint="시스템 설정 → 잠금 화면 설정 또는: defaults -currentHost write com.apple.screensaver idleTime -int 300")
     item("화면잠금", lambda: "잠김" if p.screen_locked() else "안 잠김", lambda v: v == "안 잠김")
     item("유휴", lambda: "%d초" % p.idle_seconds(), lambda v: True)
     item("OS", lambda: "Darwin %s (macOS %s)" % (p.device()["osRelease"], subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()), lambda v: True)
     item("USB", lambda: ", ".join("%s(%s)" % (u["name"], u["class"]) for u in p.usb()) or "없음", lambda v: v == "없음")
     item("활성 NIC", lambda: ", ".join(n["name"] for n in p.nics() if n["status"] in ("Up", "active")) or "없음",
-         lambda v: "," not in v)
+         lambda v: "," not in v,
+         hint="사용하지 않는 네트워크 인터페이스(이더넷·USB 테더링 등)를 끄세요")
     row("info", "OS 암호", dim("연결 때만 검사(dscl 빈 암호 인증 시도 — 앱과 같음)"))
     fbot()
     return 0
@@ -1688,8 +1855,10 @@ def redact(text, private=()):
     # 감시 기록의 대상·사용자와 연결된 USB 이름은 지금 설정에 없는 값일 수 있어 자리로 가린다
     text = re.sub(r"\(대상 .*, 사용자 .*\)", "(대상 %s, 사용자 %s)" % (HIDDEN, HIDDEN), text)
     text = re.sub(r"(USB 디스크 혹은 NIC가 연결 되어있습니다\.) .+?(?= / |$)", r"\1 " + HIDDEN, text)
+    text = re.sub(r"(\bAUTH_FAILED,)[^\s;]+", r"\1" + HIDDEN, text)
     for v in private:
         text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(v), HIDDEN, text, flags=re.I)
+    text = re.sub(r"%s:[^\s,;:]+" % re.escape(HIDDEN), HIDDEN + ":" + HIDDEN, text)
     text = re.sub(r"/Users/[^/\s]+", "/Users/" + HIDDEN, text)
     text = re.sub(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>]+", "<URL>", text, flags=re.I | re.A)
     text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<이메일>", text)
@@ -1772,6 +1941,47 @@ def cmd_report(_args, probe=None):
     return 0
 
 
+def cmd_logs(args):
+    """감시 기록(watch.log)과 openvpn 로그를 보여 주거나 실시간 추적한다."""
+    args = list(args)
+    follow = False
+    n = 30
+    which = "all"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-f", "--follow"):
+            follow = True
+        elif a == "-n":
+            val = args[i + 1] if i + 1 < len(args) else ""
+            if not (val.isascii() and val.isdigit() and 1 <= int(val) <= 10000):
+                raise Fail("-n 뒤에 1~10000 사이의 줄 수를 적으세요 (예: %s logs -n 50)." % PROG)
+            n = int(val)
+            i += 1
+        elif a in ("watch", "openvpn", "ovpn"):
+            which = "openvpn" if a == "ovpn" else a
+        else:
+            raise Fail("알 수 없는 logs 옵션: %s (사용: %s logs [watch|openvpn] [-n 줄수] [-f])" % (a, PROG))
+        i += 1
+    targets = []
+    if which in ("all", "watch"):
+        targets.append(("감시 기록", WATCH_LOG))
+    if which in ("all", "openvpn"):
+        targets.append(("openvpn 로그", OVPN_LOG))
+    if follow:
+        existing = [p for _, p in targets if os.path.exists(p)]
+        if not existing:
+            raise Fail("추적할 로그 파일이 아직 없습니다: %s" % ", ".join(p for _, p in targets))
+        return subprocess.run(["/usr/bin/tail", "-n", str(n), "-f"] + existing, check=False).returncode
+    for idx, (label, path) in enumerate(targets):
+        if idx:
+            print()
+        print("%s[%s]%s %s" % (C["b"] + C["c"], label, C["r"], dim(path)))
+        for ln in tail_lines(path, n):
+            print(ln)
+    return 0
+
+
 def cmd_select(args):
     """저장된 대상을 무시하고 다시 골라 연결한다."""
     return cmd_up(["--select"] + list(args))
@@ -1799,7 +2009,11 @@ def cmd_setup(_args):
     old = cfg.get("TARGET", "")
     target = ask("접속 대상 (비우면 %s)" % ("그대로, - 는 지우고 다시 선택" if old else "첫 연결 때 고른 것을 저장"),
                  old, cfg.get("TARGET_NAME") or old)
-    new = {"REGION": region, "ACCESS_KEY": key, "TARGET": "" if target == "-" else target}
+    def_reconn = (cfg.get("RECONNECT") or "on").lower()
+    reconn = ask("끊기면 다시 연결 (on/off)", def_reconn).lower()
+    if reconn not in ("on", "off"):
+        raise Fail("끊기면 다시 연결은 on 또는 off 만 가능합니다.")
+    new = {"REGION": region, "ACCESS_KEY": key, "TARGET": "" if target == "-" else target, "RECONNECT": reconn}
     if target != old:
         new["TARGET_NAME"] = ""
     update_config(new)
@@ -1814,10 +2028,11 @@ USAGE = """사용법:
   {0} up --limit 분   그 시간이 지나면 자동으로 끊음
   {0} select     접속 대상(개인/그룹)을 다시 골라 연결 (연결된 대상은 저장돼 다음부터 묻지 않음)
   {0} down       터미널 세션 끊기 (앱 세션은 건드리지 않음)
-  {0} status     설치·설정·연결 상태 (앱 세션도 표시)
+  {0} status     설치·설정·연결 상태 (앱 세션·남은 시간·트래픽도 표시)
+  {0} logs       최근 로그 보기 ([watch|openvpn] [-n 줄수] [-f])
   {0} check      이 맥의 기기 정책 항목 점검 (로그인 없음)
   {0} report     문제 신고용 진단 정보 (접속 키·아이디·주소는 가림)
-  {0} setup      설정 (지역·접속 키)
+  {0} setup      설정 (지역·접속 키·재연결)
   {0} help       도움말""".format(PROG)
 
 
@@ -1825,7 +2040,8 @@ def main(argv):
     cmd = argv[0] if argv else "up"
     rest = argv[1:]
     table = {"up": cmd_up, "connect": cmd_up, "down": cmd_down, "stop": cmd_down, "disconnect": cmd_down,
-             "status": cmd_status, "st": cmd_status, "check": cmd_check, "setup": cmd_setup,
+             "status": cmd_status, "st": cmd_status, "logs": cmd_logs, "log": cmd_logs,
+             "check": cmd_check, "setup": cmd_setup,
              "select": cmd_select, "report": cmd_report, "_watch": cmd_watch, "_reconnect": cmd_reconnect}
     if cmd in ("help", "-h", "--help"):
         print(USAGE)

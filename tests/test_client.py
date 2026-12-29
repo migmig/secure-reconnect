@@ -1,5 +1,6 @@
 """secure-access 클라이언트 테스트 — 가짜 Secure Access 서버로 전체 흐름을 돌린다.
 실제 서버·SSO·openvpn·sudo 는 건드리지 않는다."""
+import atexit
 import base64
 import contextlib
 import datetime as dt
@@ -38,6 +39,7 @@ def free_port():
 
 
 TMP = tempfile.mkdtemp(prefix="sa-test-")
+atexit.register(shutil.rmtree, TMP, True)
 os.environ.update({
     "SA_CONF_DIR": TMP + "/conf", "SA_PROF_DIR": TMP + "/prof", "SA_RUN_DIR": TMP + "/run",
     "SA_WRAPPER": ROOT + "/sbin/secure-access-up.in", "SA_OVPN_LOG": TMP + "/openvpn.log",
@@ -174,7 +176,8 @@ def browser(fake):
         fake.challenge = q["code_challenge"][0]
 
         def go():
-            urllib.request.urlopen(sa.REDIRECT_URI + "/?code=the-code&state=", timeout=5).read()
+            with urllib.request.urlopen(sa.REDIRECT_URI + "/?code=the-code&state=", timeout=5) as r:
+                r.read()
         threading.Thread(target=go, daemon=True).start()
     return open_browser
 
@@ -251,9 +254,10 @@ class FlowTest(unittest.TestCase):
 
     def launcher(self):
         st_a, st_p = os.stat(sa.AUTH), os.stat(sa.PROFILE)
-        self.launched.append({"auth": open(sa.AUTH).read(), "profile": open(sa.PROFILE).read(),
-                              "auth_mode": stat.S_IMODE(st_a.st_mode), "profile_mode": stat.S_IMODE(st_p.st_mode),
-                              "dir_mode": stat.S_IMODE(os.stat(sa.PROF_DIR).st_mode)})
+        with open(sa.AUTH, encoding="utf-8") as fa, open(sa.PROFILE, encoding="utf-8") as fp:
+            self.launched.append({"auth": fa.read(), "profile": fp.read(),
+                                  "auth_mode": stat.S_IMODE(st_a.st_mode), "profile_mode": stat.S_IMODE(st_p.st_mode),
+                                  "dir_mode": stat.S_IMODE(os.stat(sa.PROF_DIR).st_mode)})
         return 0
 
     def up(self, probe=None, args=(), typed=None):
@@ -648,6 +652,46 @@ class WatchTest(unittest.TestCase):
         self.watch()
         self.assertEqual((self.spawned, self.notes), ([], []))
 
+    def test_watch_stops_when_ovpn_pid_replaced_and_keeps_new_session(self):
+        cleaned = []
+        with mock.patch.object(sa, "sudo_cleanup", lambda: cleaned.append(1)):
+            # 감시하던 openvpn(4242) 대신 새 세션(9999)이 이미 시작된 상황
+            calls = [0]
+            def replaced_pid():
+                calls[0] += 1
+                if calls[0] == 1:
+                    # 새 감시가 이미 SESSION 을 덮어쓴 상태를 흉내 낸다
+                    sa.save_session({"watch_pid": 999999, "target": "새대상"})
+                return 9999
+            with mock.patch.object(sa, "cli_pid", replaced_pid):
+                payload = {"access_key": ACCESS_KEY, "tid": "tid-1", "cid": "cid-1", "token": TOKEN,
+                           "user_id": USER_ID, "source": self.fake.sources[0], "policy": self.fake.policy,
+                           "started": int(time.time()) - 3600, "ovpn_pid": 4242}
+                with mock.patch.object(sa.sys, "stdin", io.StringIO(json.dumps(payload))):
+                    self.assertEqual(sa.cmd_watch([]), 0)
+        self.assertEqual(self.fake.revoked, 1)
+        self.assertEqual(cleaned, [])                          # 새 세션의 root 파일은 건드리지 않음
+        self.assertEqual(sa.read_session()["watch_pid"], 999999)   # 새 session.json 유지
+        self.assertEqual((self.spawned, self.notes), ([], []))
+
+    def test_watch_handles_sigterm_gracefully(self):
+        def trigger_term():
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 4242
+        with mock.patch.object(sa, "cli_pid", trigger_term):
+            log = self.watch()
+        self.assertIn("(직접 끊음)", log)
+        self.assertEqual((self.spawned, self.notes), ([], []))
+
+    def test_watch_log_rotation_and_mode(self):
+        sa.wlog("a" * 100)
+        self.assertEqual(stat.S_IMODE(os.stat(sa.WATCH_LOG).st_mode), 0o600)
+        sa.rotate_watch_log(max_bytes=10)
+        self.assertTrue(os.path.exists(sa.WATCH_LOG + ".1"))
+        self.assertFalse(os.path.exists(sa.WATCH_LOG))
+        sa.wlog("fresh")
+        self.assertEqual(stat.S_IMODE(os.stat(sa.WATCH_LOG).st_mode), 0o600)
+
 
 class ReconnectTest(unittest.TestCase):
     def setUp(self):
@@ -767,6 +811,106 @@ ssl.SSLError: bad cert for db.corp.example에서 실패
             self.assertIn("설정 파일: 아니오", self.report())
         finally:
             self.setUp()
+
+    def test_hides_user_id_even_without_auth_file(self):
+        os.remove(sa.AUTH)
+        out = self.report()
+        self.assertNotIn(USER_ID, out)
+        self.assertNotIn(ACCESS_KEY, out)
+        self.assertIn("AUTH_FAILED", out)
+
+
+class NotifyAndUxTest(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+        sa.write_private(sa.CONF, 'REGION="capital"\nACCESS_KEY="%s"\n' % ACCESS_KEY)
+
+    def tearDown(self):
+        for p in (sa.OVPN_LOG, sa.WATCH_LOG, sa.WATCH_LOG + ".1"):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+        shutil.rmtree(sa.CONF_DIR, ignore_errors=True)
+
+    def test_notify_passes_korean_via_argv_and_applescript_accepts_it(self):
+        msg = '최대 세션 시간이 1분 남았습니다. "주의"\n줄바꿈'
+        with mock.patch.object(sa.subprocess, "run") as m:
+            sa.notify(msg)
+        args = m.call_args[0][0]
+        self.assertEqual(args[0], "/usr/bin/osascript")
+        self.assertEqual(args[-2:], ["--", msg])
+        # 실제 osascript 가 같은 on run argv 패턴으로 한글·따옴표·개행을 오류 없이 처리하는지 확인
+        if os.path.exists("/usr/bin/osascript"):
+            p = subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e", "return item 1 of argv",
+                                "-e", "end run", "--", msg], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), msg.strip())
+
+    def test_status_shows_usage_and_handles_vanished_session(self):
+        now = int(time.time())
+        sa.save_session({"watch_pid": os.getpid(), "target": "개발망", "target_kind": "개인",
+                         "started": now - 600, "session_limit_sec": 3600, "traffic_limit_kb": 102400,
+                         "last_check": "10:00:00", "last_result": "정상"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(sa, "ps_openvpn", lambda: [(4242, "cli", "x")]), \
+                mock.patch.object(sa, "cli_pid", lambda: 4242), \
+                mock.patch.object(sa, "mgmt_state", lambda: ("CONNECTED", "10.0.0.2", "1.2.3.4", now - 600)), \
+                mock.patch.object(sa, "mgmt_bytes", lambda: 10 * 1024 * 1024):
+            self.assertEqual(sa.cmd_status([]), 0)
+        s = out.getvalue()
+        self.assertIn("남은 시간", s)
+        self.assertIn("트래픽 10.0MB / 100.0MB", s)
+        # watcher_pid 확인 직후 session.json 이 사라져도 크래시하지 않음
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2), \
+                mock.patch.object(sa, "ps_openvpn", lambda: [(4242, "cli", "x")]), \
+                mock.patch.object(sa, "cli_pid", lambda: 4242), \
+                mock.patch.object(sa, "mgmt_state", lambda: ("CONNECTED", "10.0.0.2", "1.2.3.4", now - 600)), \
+                mock.patch.object(sa, "watcher_pid", lambda: 12345), \
+                mock.patch.object(sa, "read_session", lambda: None):
+            self.assertEqual(sa.cmd_status([]), 0)
+        self.assertIn("감시 프로세스 없음", out2.getvalue())
+
+    def test_logs_command_filters_and_validates(self):
+        sa.wlog("watch line 1")
+        sa.wlog("watch line 2")
+        with open(sa.OVPN_LOG, "w", encoding="utf-8") as f:
+            f.write("ovpn line 1\novpn line 2\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sa.cmd_logs(["watch", "-n", "1"]), 0)
+        self.assertIn("watch line 2", out.getvalue())
+        self.assertNotIn("watch line 1", out.getvalue())
+        self.assertNotIn("ovpn line", out.getvalue())
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertEqual(sa.cmd_logs(["openvpn", "-n", "1"]), 0)
+        self.assertIn("ovpn line 2", out2.getvalue())
+        self.assertNotIn("watch line", out2.getvalue())
+        with self.assertRaises(sa.Fail):
+            sa.cmd_logs(["-n", "0"])
+        with self.assertRaises(sa.Fail):
+            sa.cmd_logs(["--unknown"])
+
+    def test_check_shows_fix_hints(self):
+        out = io.StringIO()
+        probe = Probe(fw=False, ss="error",
+                      nic_list=[{"name": "en0", "status": "active"}, {"name": "en7", "status": "active"}])
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sa.cmd_check([], probe=probe), 0)
+        s = out.getvalue()
+        self.assertIn("방화벽을 켜세요", s)
+        self.assertIn("com.apple.screensaver idleTime", s)
+        self.assertIn("네트워크 인터페이스", s)
+
+    def test_setup_saves_reconnect_option(self):
+        answers = iter(["capital", ACCESS_KEY, "", "off"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("builtins.input", lambda *_: next(answers)):
+            self.assertEqual(sa.cmd_setup([]), 0)
+        self.assertEqual(sa.load_config()["RECONNECT"], "off")
 
 
 class Tls13Test(unittest.TestCase):

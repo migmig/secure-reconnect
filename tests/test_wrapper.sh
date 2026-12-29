@@ -63,5 +63,14 @@ expect ok     "verb 허용 범위(4)"                  "verb 4"
 if printf '' | bash "$W" --validate 2>/dev/null; then fail=$((fail+1)); echo "  ❌ 빈 프로필 통과"; else pass=$((pass+1)); echo "  ✅ reject  빈 프로필"; fi
 # root 가 아닐 때 --up 은 거부
 if bash "$W" --up 2>/dev/null; then fail=$((fail+1)); echo "  ❌ 비root --up 통과"; else pass=$((pass+1)); echo "  ✅ reject  root 아닌 --up"; fi
+# tools/install.sh 의 FILES 와 sbin/secure-access-up.in 의 check_root_owned 파일 목록 일치 확인
+INSTALL_SH="$(cd "$(dirname "$0")/.." && pwd)/tools/install.sh"
+inst_files="$(sed -n 's/^FILES="\([^"]*\)"/\1/p' "$INSTALL_SH" | tr ' ' '\n' | sort)"
+wrap_files="$(awk '/^for f in openvpn/,/; do/' "$W" | sed -e 's/^for f in //' -e 's/; do.*//' -e 's/\\//' | tr -s ' \t\n' '\n' | grep -v '^$' | sort)"
+if [ "$inst_files" = "$wrap_files" ]; then
+  pass=$((pass+1)); echo "  ✅ ok      install.sh 와 wrapper 의 LIBEXEC 파일 목록 일치"
+else
+  fail=$((fail+1)); echo "  ❌ ok      install.sh 와 wrapper 의 LIBEXEC 파일 목록 불일치"
+fi
 echo "wrapper: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

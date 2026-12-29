@@ -28,7 +28,7 @@ purge: uninstall ## 💣 제거 + 설정까지 삭제 [sudo]
 
 ##@ 개발
 test: ## 🧪 테스트 (실제 로그인·연결 없음)
-	@$(call PYRUN,--find) -m unittest discover -s tests -p 'test_*.py' -v
+	@$(call PYRUN,--find) -W error -m unittest discover -s tests -p 'test_*.py' -v
 	@bash tests/test_wrapper.sh
 	@bash tests/test_alias.sh
 	@bash tests/test_python.sh

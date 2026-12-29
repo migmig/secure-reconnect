@@ -32,6 +32,12 @@ main(){
   installed="$("$BIN/secure-access" --version 2>/dev/null | awk '{print $2}' || true)"
   say "설치됨 ${installed:-없음} → 최신 $target"
   if [ "$installed" = "$target" ]; then
+    local app_ovpn="/Applications/NAVER Cloud Secure Access.app/Contents/Resources/vpn/openvpn"
+    local lib_ovpn="/usr/local/libexec/secure-access/bin/openvpn"
+    if [ -f "$app_ovpn" ] && [ -f "$lib_ovpn" ] && \
+       [ "$(shasum -a 256 < "$app_ovpn")" != "$(shasum -a 256 < "$lib_ovpn")" ]; then
+      say "⚠️  Secure Access 앱이 업데이트되어 openvpn 복사본이 다릅니다 — 'make install' 을 다시 실행하세요"
+    fi
     printf '╰─ ✅ 이미 최신입니다 (앱을 업데이트했다면 make install)\n\n'
     return 0
   fi

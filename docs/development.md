@@ -16,3 +16,8 @@ PR 을 올리거나 `main` 에 머지하면 GitHub 이 macOS 에서 같은 테�
 2. `main` 에서 같은 번호로 릴리스를 냅니다: `gh release create v0.2.0 --target main --generate-notes`
 
 `make update` 는 정식 릴리스(`vX.Y.Z` 태그)만 받습니다. `main` 에만 있는 변경은 릴리스를 내야 사용자에게 갑니다.
+
+## 관련 문서
+
+- [보안 점검 및 개선 내역](security-review.md)
+- [개선점 분석 및 진행 내역](improvements.md)

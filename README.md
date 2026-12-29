@@ -39,10 +39,11 @@ vpn             # 연결 (서브 계정이면 브라우저에서 '서브 계정 
 | `vpn up --limit <분>` | 연결하고 지정한 시간(1~1440분)이 지나면 자동으로 끊기 |
 | `vpn select` | 대상(개인/그룹)을 다시 골라 연결. 연결 중이면 먼저 `vpn down` |
 | `vpn down` | 끊기 (앱으로 연결한 세션은 건드리지 않음) |
-| `vpn status` | 설치·설정·연결 상태 (앱으로 연결한 세션도 표시) |
+| `vpn status` | 설치·설정·연결 상태 (앱 세션·남은 시간·트래픽도 표시) |
+| `vpn logs` | 최근 감시 기록·openvpn 로그 보기 (`watch` / `openvpn`, `-n`, `-f`) |
 | `vpn check` | 이 맥의 기기 정책 항목 점검 (로그인 없음) |
 | `vpn report` | 문제 신고용 진단 정보 출력 (버전·설치·설정 상태·최근 로그). 어디에도 보내지 않음 |
-| `vpn setup` | 지역·접속 키·기본 대상 설정 |
+| `vpn setup` | 지역·접속 키·기본 대상·자동 재연결 설정 |
 | `vpn --version` | 설치된 버전 |
 
 `secure-access` 라는 이름으로도 똑같이 실행됩니다.
@@ -95,5 +96,5 @@ make purge      # 설정까지 삭제
 - [설치 옵션](docs/install-options.md): 명령 이름 바꾸기, Python 고르기, naver-vpn 과 함께 쓰기
 - [끊겼을 때 다시 연결하기](docs/reconnect.md): 다시 연결하는 조건, 취소하고 끄는 법, 자동 끊기 확인
 - [동작 방식](docs/how-it-works.md): 연결 순서, 기기 정책 검사, 실제로 확인된 범위
-- [설치되는 것과 보안](docs/security.md): 설치 경로, root 래퍼의 안전장치
-- [개발·릴리스](docs/development.md): 테스트, 릴리스 내는 방법
+- [설치되는 것과 보안](docs/security.md): 설치 경로, root 래퍼의 안전장치 ([보안 점검 내역](docs/security-review.md))
+- [개발·릴리스](docs/development.md): 테스트, 릴리스 내는 방법 ([개선점 분석](docs/improvements.md))
